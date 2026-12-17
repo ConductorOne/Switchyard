@@ -230,7 +230,8 @@ fn stamp_streamed_response_model(
         }
         WireFormat::BedrockConverse
         | WireFormat::OpenAiDecisions
-        | WireFormat::TypesafeSystemOne => {}
+        | WireFormat::TypesafeSystemOne
+        | WireFormat::GeminiDecisions => {}
     }
 }
 

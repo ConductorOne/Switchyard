@@ -345,7 +345,8 @@ fn native_abuse_identity_is_preserved_but_not_mapped() -> TestResult {
                     }),
                     WireFormat::BedrockConverse
                     | WireFormat::OpenAiDecisions
-                    | WireFormat::TypesafeSystemOne => unreachable!(),
+                    | WireFormat::TypesafeSystemOne
+                    | WireFormat::GeminiDecisions => unreachable!(),
                 };
                 if source == WireFormat::AnthropicMessages {
                     if let Some(identity) = identity {
@@ -460,7 +461,8 @@ fn openai_target_prompt_preserves_native_request_fields() -> TestResult {
             WireFormat::AnthropicMessages
             | WireFormat::BedrockConverse
             | WireFormat::OpenAiDecisions
-            | WireFormat::TypesafeSystemOne => unreachable!(),
+            | WireFormat::TypesafeSystemOne
+            | WireFormat::GeminiDecisions => unreachable!(),
         }
 
         let mut request = engine.decode_request(format, &body, &policy)?.request;
@@ -735,7 +737,8 @@ fn anthropic_target_prompt_preserves_native_request_fields() -> TestResult {
                 WireFormat::AnthropicMessages
                 | WireFormat::BedrockConverse
                 | WireFormat::OpenAiDecisions
-                | WireFormat::TypesafeSystemOne => unreachable!(),
+                | WireFormat::TypesafeSystemOne
+                | WireFormat::GeminiDecisions => unreachable!(),
             };
             if has_fields {
                 for (key, value) in fields.as_object().ok_or("expected fields object")? {

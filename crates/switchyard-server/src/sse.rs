@@ -87,7 +87,8 @@ fn frame_event(
         WireFormat::OpenAiChat
         | WireFormat::BedrockConverse
         | WireFormat::OpenAiDecisions
-        | WireFormat::TypesafeSystemOne => Ok(Event::default().data(data)),
+        | WireFormat::TypesafeSystemOne
+        | WireFormat::GeminiDecisions => Ok(Event::default().data(data)),
         WireFormat::AnthropicMessages | WireFormat::OpenAiResponses => {
             let event_type = value
                 .get("type")
@@ -101,17 +102,19 @@ fn frame_event(
 
 fn error_event(target_format: WireFormat, message: String, redactor: &Redactor) -> Event {
     match target_format {
-        WireFormat::OpenAiChat | WireFormat::OpenAiDecisions => Event::default().data(
-            redactor.json(
-                json!({
-                    "error": {
-                        "message": message,
-                        "type": "SwitchyardError",
-                    }
-                })
-                .to_string(),
-            ),
-        ),
+        WireFormat::OpenAiChat | WireFormat::OpenAiDecisions | WireFormat::GeminiDecisions => {
+            Event::default().data(
+                redactor.json(
+                    json!({
+                        "error": {
+                            "message": message,
+                            "type": "SwitchyardError",
+                        }
+                    })
+                    .to_string(),
+                ),
+            )
+        }
         WireFormat::TypesafeSystemOne => Event::default().data(
             redactor.json(
                 json!({
