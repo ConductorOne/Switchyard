@@ -29,6 +29,9 @@ pub enum WireFormat {
     /// TypeSafe System One API (`POST /v1/systemone`).
     #[serde(rename = "typesafe_systemone")]
     TypesafeSystemOne,
+    /// Google Gemini / Vertex AI Decisions API (`POST /v1beta/decisions`).
+    #[serde(rename = "gemini_decisions")]
+    GeminiDecisions,
 }
 
 impl WireFormat {
@@ -41,6 +44,7 @@ impl WireFormat {
             Self::BedrockConverse => "bedrock_converse",
             Self::OpenAiDecisions => "openai_decisions",
             Self::TypesafeSystemOne => "typesafe_systemone",
+            Self::GeminiDecisions => "gemini_decisions",
         }
     }
 }

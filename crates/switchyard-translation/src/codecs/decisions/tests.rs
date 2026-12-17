@@ -10,6 +10,7 @@ use crate::util::prepare_request_for_target;
 
 const OPENAI: WireFormat = WireFormat::OpenAiDecisions;
 const TYPESAFE: WireFormat = WireFormat::TypesafeSystemOne;
+const GEMINI: WireFormat = WireFormat::GeminiDecisions;
 
 // Replays nothing from the source body, so assertions see what the normalized IR re-encodes.
 fn rebuilt() -> TranslationPolicy {
@@ -110,6 +111,54 @@ fn typesafe_response() -> Value {
     })
 }
 
+fn gemini_request() -> Value {
+    json!({
+        "model": "gemini-decision-2",
+        "input": "I was charged twice for my subscription.",
+        "questions": {
+            "refund": {
+                "type": "noul",
+                "instructions": "Is the customer asking for money back?",
+                "criteria": {"true": "asks for a refund", "false": "does not"}
+            },
+            "department": {
+                "type": "choice",
+                "instructions": "Which team should handle this?",
+                "criteria": {"billing": "Charges and refunds", "technical": "Bugs and outages"}
+            },
+            "urgency": {
+                "type": "score",
+                "instructions": "How urgent is this?",
+                "criteria": ["low", "high"]
+            }
+        },
+        "providerOptions": {"gateway": {"only": ["google"]}}
+    })
+}
+
+fn gemini_response() -> Value {
+    json!({
+        "model": "gemini-decision-2",
+        "answers": {
+            "refund": {"type": "noul", "noul": 0.98},
+            "department": {
+                "type": "choice", "choice": "billing", "confidence": 0.9,
+                "probabilities": {"billing": 0.9, "technical": 0.1}
+            },
+            "urgency": {
+                "type": "score", "score": 0.7, "confidence": 0.5,
+                "probabilities": {"0": 0.3, "1": 0.7},
+                "legend": {"0": "low", "1": "high"}
+            }
+        },
+        "usage": {
+            "total_input_tokens": 275,
+            "total_output_tokens": 20,
+            "total_tokens": 295
+        }
+    })
+}
+
 #[test]
 fn openai_request_decodes_questions_and_input() {
     let engine = TranslationEngine::default();
@@ -142,7 +191,11 @@ fn openai_request_decodes_questions_and_input() {
 #[test]
 fn same_format_replays_the_exact_body_with_the_routed_model() {
     let engine = TranslationEngine::default();
-    for (format, body) in [(OPENAI, openai_request()), (TYPESAFE, typesafe_request())] {
+    for (format, body) in [
+        (OPENAI, openai_request()),
+        (TYPESAFE, typesafe_request()),
+        (GEMINI, gemini_request()),
+    ] {
         let policy = TranslationPolicy::default();
         let mut request = engine
             .decode_request(format, &body, &policy)
@@ -163,7 +216,11 @@ fn same_format_replays_the_exact_body_with_the_routed_model() {
 #[test]
 fn requests_round_trip_through_the_neutral_ir() {
     let engine = TranslationEngine::default();
-    for (format, body) in [(OPENAI, openai_request()), (TYPESAFE, typesafe_request())] {
+    for (format, body) in [
+        (OPENAI, openai_request()),
+        (TYPESAFE, typesafe_request()),
+        (GEMINI, gemini_request()),
+    ] {
         let request = engine
             .decode_request(format, &body, &rebuilt())
             .unwrap()
@@ -179,7 +236,11 @@ fn requests_round_trip_through_the_neutral_ir() {
 #[test]
 fn responses_round_trip_through_the_neutral_ir() {
     let engine = TranslationEngine::default();
-    for (format, body) in [(OPENAI, openai_response()), (TYPESAFE, typesafe_response())] {
+    for (format, body) in [
+        (OPENAI, openai_response()),
+        (TYPESAFE, typesafe_response()),
+        (GEMINI, gemini_response()),
+    ] {
         let response = engine
             .decode_response(format, &body, &rebuilt())
             .unwrap()
@@ -320,9 +381,11 @@ fn decision_and_conversation_formats_do_not_translate() {
     let chat = json!({"model": "m", "messages": [{"role": "user", "content": "hi"}]});
     for (source, target, body) in [
         (WireFormat::OpenAiChat, OPENAI, chat.clone()),
-        (WireFormat::OpenAiChat, TYPESAFE, chat),
+        (WireFormat::OpenAiChat, TYPESAFE, chat.clone()),
+        (WireFormat::OpenAiChat, GEMINI, chat),
         (OPENAI, WireFormat::OpenAiChat, openai_request()),
         (TYPESAFE, WireFormat::AnthropicMessages, typesafe_request()),
+        (GEMINI, WireFormat::OpenAiChat, gemini_request()),
     ] {
         let error = engine
             .translate_request(source, target, &body, &rebuilt())
@@ -481,4 +544,215 @@ fn a_choice_without_a_description_describes_itself_for_system_one() {
         encoded["questions"]["q"]["criteria"],
         json!({"billing": "Charges", "technical": "technical"})
     );
+}
+
+#[test]
+fn gemini_response_usage_round_trips_exact_token_fields() {
+    let engine = TranslationEngine::default();
+    let decoded = engine
+        .decode_response(GEMINI, &gemini_response(), &rebuilt())
+        .unwrap()
+        .response;
+    assert_eq!(decoded.usage.input_tokens, Some(275));
+    assert_eq!(decoded.usage.output_tokens, Some(20));
+    assert_eq!(decoded.usage.total_tokens, Some(295));
+
+    let encoded = engine
+        .encode_response(GEMINI, &decoded, &rebuilt())
+        .unwrap()
+        .body;
+    assert_eq!(encoded, gemini_response());
+}
+
+#[test]
+fn gemini_and_openai_cross_translate_requests_and_responses() {
+    let engine = TranslationEngine::default();
+
+    // OpenAI -> Gemini request
+    let to_gemini = engine
+        .translate_request(OPENAI, GEMINI, &openai_request(), &rebuilt())
+        .unwrap()
+        .body;
+    assert_eq!(
+        to_gemini["input"],
+        "The package arrived with a broken screen. I want my money back."
+    );
+    assert_eq!(to_gemini["questions"]["damaged"]["type"], "noul");
+    assert_eq!(
+        to_gemini["questions"]["queue"]["criteria"],
+        json!({"billing": "Refunds and payments", "shipping": "Delivery and damaged items"})
+    );
+    assert_eq!(
+        to_gemini["questions"]["urgency"]["criteria"],
+        json!(["low", "medium", "high"])
+    );
+    assert_eq!(
+        to_gemini["providerOptions"],
+        openai_request()["providerOptions"]
+    );
+
+    // Gemini -> OpenAI request
+    let to_openai = engine
+        .translate_request(GEMINI, OPENAI, &gemini_request(), &rebuilt())
+        .unwrap();
+    assert_eq!(
+        to_openai.body["input"],
+        "I was charged twice for my subscription."
+    );
+    assert_eq!(to_openai.body["questions"][0]["type"], "predicate");
+    assert_eq!(to_openai.body["questions"][0]["name"], "refund");
+    assert_eq!(
+        to_openai.body["questions"][1]["choices"][1]["value"],
+        "technical"
+    );
+    assert_eq!(to_openai.body["questions"][2]["levels"][1]["label"], "high");
+    // Noul criteria have no OpenAI predicate equivalent, so a lossy diagnostic is emitted.
+    assert!(!to_openai.diagnostics.is_empty());
+
+    // OpenAI -> Gemini response
+    let resp_to_gemini = engine
+        .translate_response(OPENAI, GEMINI, &openai_response(), &rebuilt())
+        .unwrap()
+        .body;
+    assert_eq!(
+        resp_to_gemini["answers"]["damaged"],
+        json!({"type": "noul", "noul": 0.95})
+    );
+    assert_eq!(
+        resp_to_gemini["answers"]["urgency"]["legend"],
+        json!({"0": "low", "1": "medium", "2": "high"})
+    );
+    assert_eq!(
+        resp_to_gemini["usage"],
+        json!({"total_input_tokens": 96, "total_output_tokens": 0, "total_tokens": 96})
+    );
+
+    // Gemini -> OpenAI response
+    let resp_to_openai = engine
+        .translate_response(GEMINI, OPENAI, &gemini_response(), &rebuilt())
+        .unwrap()
+        .body;
+    assert_eq!(
+        resp_to_openai["answers"][0],
+        json!({"type": "predicate", "name": "refund", "probability": 0.98})
+    );
+    assert_eq!(
+        resp_to_openai["answers"][2]["probabilities"][1],
+        json!({"value": 1, "label": "high", "probability": 0.7})
+    );
+    assert_eq!(
+        resp_to_openai["usage"],
+        json!({"input_tokens": 275, "output_tokens": 20, "total_tokens": 295})
+    );
+}
+
+#[test]
+fn gemini_and_system_one_cross_translate_requests_and_responses() {
+    let engine = TranslationEngine::default();
+
+    // Gemini -> TypeSafe request (preserves noul criteria losslessly; input -> state)
+    let to_typesafe = engine
+        .translate_request(GEMINI, TYPESAFE, &gemini_request(), &rebuilt())
+        .unwrap();
+    assert!(to_typesafe.diagnostics.is_empty());
+    assert_eq!(to_typesafe.body["state"], gemini_request()["input"]);
+    assert_eq!(to_typesafe.body["questions"], gemini_request()["questions"]);
+    assert!(to_typesafe.body.get("input").is_none());
+
+    // TypeSafe -> Gemini request (preserves noul criteria losslessly; state -> input)
+    let to_gemini = engine
+        .translate_request(TYPESAFE, GEMINI, &typesafe_request(), &rebuilt())
+        .unwrap();
+    assert!(to_gemini.diagnostics.is_empty());
+    assert_eq!(to_gemini.body["input"], typesafe_request()["state"]);
+    assert_eq!(to_gemini.body["questions"], typesafe_request()["questions"]);
+    assert!(to_gemini.body.get("state").is_none());
+
+    // Gemini -> TypeSafe response
+    let resp_to_typesafe = engine
+        .translate_response(GEMINI, TYPESAFE, &gemini_response(), &rebuilt())
+        .unwrap()
+        .body;
+    assert_eq!(resp_to_typesafe["answers"], gemini_response()["answers"]);
+    assert_eq!(
+        resp_to_typesafe["usage"],
+        json!({"input_tokens": 275, "output_tokens": 20})
+    );
+
+    // TypeSafe -> Gemini response
+    let resp_to_gemini = engine
+        .translate_response(TYPESAFE, GEMINI, &typesafe_response(), &rebuilt())
+        .unwrap()
+        .body;
+    assert_eq!(resp_to_gemini["answers"], typesafe_response()["answers"]);
+    assert_eq!(
+        resp_to_gemini["usage"],
+        json!({"total_input_tokens": 275, "total_output_tokens": 20, "total_tokens": 295})
+    );
+}
+
+#[test]
+fn gemini_usage_handles_input_only_and_refused_noul() {
+    let engine = TranslationEngine::default();
+    let body = json!({
+        "model": "gemini-decision-2",
+        "answers": {"refund": {"type": "noul", "noul": 0, "refused": true}},
+        "usage": {"total_input_tokens": 120}
+    });
+    let decoded = engine
+        .decode_response(GEMINI, &body, &rebuilt())
+        .unwrap()
+        .response;
+    assert_eq!(
+        decoded.decisions.as_ref().unwrap()[0].answer,
+        WireDecisionAnswer::Refusal
+    );
+    assert_eq!(decoded.usage.input_tokens, Some(120));
+    assert_eq!(decoded.usage.output_tokens, None);
+    assert_eq!(decoded.usage.total_tokens, None);
+
+    let to_openai = engine
+        .encode_response(OPENAI, &decoded, &rebuilt())
+        .unwrap()
+        .body;
+    assert_eq!(
+        to_openai["answers"][0],
+        json!({"type": "refusal", "name": "refund"})
+    );
+    assert_eq!(
+        to_openai["usage"],
+        json!({"input_tokens": 120, "output_tokens": 0, "total_tokens": 120})
+    );
+}
+
+#[test]
+fn gemini_rejects_images_and_duplicate_keys() {
+    let engine = TranslationEngine::default();
+    let image_req = json!({
+        "input": [{
+            "role": "user",
+            "content": [
+                {"type": "input_text", "text": "Inspect"},
+                {"type": "input_image", "image_url": "data:image/png;base64,iVBORw0KGgo="}
+            ]
+        }],
+        "questions": [{"type": "predicate", "name": "ok", "instructions": "Is it ok?"}]
+    });
+    assert!(
+        engine
+            .translate_request(OPENAI, GEMINI, &image_req, &rebuilt())
+            .is_err()
+    );
+
+    let dup_req = json!({
+        "input": "x",
+        "questions": [
+            {"type": "predicate", "instructions": "first"},
+            {"type": "predicate", "name": "0", "instructions": "second"}
+        ]
+    });
+    assert!(matches!(
+        engine.translate_request(OPENAI, GEMINI, &dup_req, &rebuilt()),
+        Err(TranslationError::InvalidValue { .. })
+    ));
 }

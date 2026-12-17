@@ -12,7 +12,9 @@ use crate::LlmResponseStreamEvent;
 use crate::codecs::FormatCodec;
 use crate::codecs::anthropic::AnthropicMessagesCodec;
 use crate::codecs::bedrock::BedrockConverseCodec;
-use crate::codecs::decisions::{OpenAiDecisionsCodec, TypesafeSystemOneCodec};
+use crate::codecs::decisions::{
+    GeminiDecisionsCodec, OpenAiDecisionsCodec, TypesafeSystemOneCodec,
+};
 use crate::codecs::openai_chat::OpenAiChatCodec;
 use crate::codecs::responses::OpenAiResponsesCodec;
 use crate::codecs::stream::{
@@ -66,6 +68,7 @@ impl FormatRegistry {
         registry.register(OpenAiResponsesCodec);
         registry.register(OpenAiDecisionsCodec);
         registry.register(TypesafeSystemOneCodec);
+        registry.register(GeminiDecisionsCodec);
         registry
     }
 
@@ -356,9 +359,13 @@ impl TranslationEngine {
 
 // Decision formats carry typed questions and answers, so they only translate to each other.
 fn is_decision_format(format: &FormatId) -> bool {
-    [WireFormat::OpenAiDecisions, WireFormat::TypesafeSystemOne]
-        .iter()
-        .any(|decision| format.as_str() == decision.as_str())
+    [
+        WireFormat::OpenAiDecisions,
+        WireFormat::TypesafeSystemOne,
+        WireFormat::GeminiDecisions,
+    ]
+    .iter()
+    .any(|decision| format.as_str() == decision.as_str())
 }
 
 fn ensure_request_family(request: &LlmRequest, target: &FormatId) -> Result<()> {

@@ -297,6 +297,7 @@ fn format_key(format: WireFormat) -> &'static str {
         WireFormat::BedrockConverse => "bedrock_converse",
         WireFormat::OpenAiDecisions => "openai_decisions",
         WireFormat::TypesafeSystemOne => "typesafe_systemone",
+        WireFormat::GeminiDecisions => "gemini_decisions",
     }
 }
 
@@ -590,7 +591,9 @@ fn request_fixture(format: WireFormat) -> Value {
             "additionalModelRequestFields": {"top_k": 20},
             "requestMetadata": {"trace": "bedrock-request"}
         }),
-        WireFormat::OpenAiDecisions | WireFormat::TypesafeSystemOne => unreachable!(),
+        WireFormat::OpenAiDecisions
+        | WireFormat::TypesafeSystemOne
+        | WireFormat::GeminiDecisions => unreachable!(),
     }
 }
 
@@ -754,6 +757,8 @@ fn response_fixture(format: WireFormat) -> Value {
             "metrics": {"latencyMs": 42},
             "additionalModelResponseFields": {"trace": "bedrock-response"}
         }),
-        WireFormat::OpenAiDecisions | WireFormat::TypesafeSystemOne => unreachable!(),
+        WireFormat::OpenAiDecisions
+        | WireFormat::TypesafeSystemOne
+        | WireFormat::GeminiDecisions => unreachable!(),
     }
 }

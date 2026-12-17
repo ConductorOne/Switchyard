@@ -1503,7 +1503,10 @@ impl ApiError {
                 "message": self.message.clone(),
                 "error_type": self.error_type,
             }),
-            WireFormat::OpenAiChat | WireFormat::OpenAiResponses | WireFormat::OpenAiDecisions => {
+            WireFormat::OpenAiChat
+            | WireFormat::OpenAiResponses
+            | WireFormat::OpenAiDecisions
+            | WireFormat::GeminiDecisions => {
                 json!({
                     "error": {
                         "message": self.message.clone(),
