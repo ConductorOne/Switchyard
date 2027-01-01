@@ -86,6 +86,13 @@ impl MediaProcessor {
                     "Converse media preparation is unsupported",
                 ));
             }
+            WireFormat::OpenAiDecisions
+            | WireFormat::TypesafeSystemOne
+            | WireFormat::GeminiDecisions => {
+                return Err(MediaError::Invalid(
+                    "decision media preparation is unsupported",
+                ));
+            }
         };
         if let Some(limit) = config.max_images.filter(|limit| *limit > 0) {
             let count: usize = body_keys
@@ -592,6 +599,24 @@ mod tests {
                     Err(MediaError::Invalid("unrecognized video source"))
                 ));
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn decision_requests_are_not_rewritten_by_media_preparation() {
+        let processor = processor(MediaConfig::default());
+        let original = json!({"input": [{"type": "text", "text": "choose a route"}]});
+        for format in [
+            WireFormat::OpenAiDecisions,
+            WireFormat::TypesafeSystemOne,
+            WireFormat::GeminiDecisions,
+        ] {
+            let mut body = original.clone();
+            assert!(matches!(
+                processor.prepare(&mut body, format).await,
+                Err(MediaError::Invalid(_))
+            ));
+            assert_eq!(body, original);
         }
     }
 
