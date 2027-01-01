@@ -85,7 +85,6 @@ fn frame_event(
     let data = redactor.json(serde_json::to_string(&value)?);
     match target_format {
         WireFormat::OpenAiChat
-        | WireFormat::BedrockConverse
         | WireFormat::OpenAiDecisions
         | WireFormat::TypesafeSystemOne
         | WireFormat::GeminiDecisions => Ok(Event::default().data(data)),
@@ -97,6 +96,7 @@ fn frame_event(
                 .to_string();
             Ok(Event::default().event(event_type).data(data))
         }
+        WireFormat::AmazonConverse => unreachable!("Converse does not support SSE streaming"),
     }
 }
 
@@ -124,16 +124,6 @@ fn error_event(target_format: WireFormat, message: String, redactor: &Redactor) 
                 .to_string(),
             ),
         ),
-        WireFormat::BedrockConverse => Event::default().data(
-            redactor.json(
-                json!({
-                    "modelStreamErrorException": {
-                        "message": message,
-                    }
-                })
-                .to_string(),
-            ),
-        ),
         WireFormat::AnthropicMessages | WireFormat::OpenAiResponses => {
             let error_type = if target_format == WireFormat::AnthropicMessages {
                 "api_error"
@@ -153,6 +143,7 @@ fn error_event(target_format: WireFormat, message: String, redactor: &Redactor) 
                 ),
             )
         }
+        WireFormat::AmazonConverse => unreachable!("Converse does not support SSE streaming"),
     }
 }
 
@@ -264,6 +255,7 @@ mod tests {
                 LlmClientError::UpstreamHttp {
                     status: axum::http::StatusCode::BAD_GATEWAY,
                     body: format!("upstream failed: {LEAKED}"),
+                    headers: Box::default(),
                 },
             ))]))
         })?;

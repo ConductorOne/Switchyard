@@ -5,7 +5,7 @@ It reads its model providers from `~/.omp/agent/models.yml`. Add Switchyard ther
 `omp` sends every model call to `switchyard-server`. `omp` has no `--base-url` flag, and
 setting `OPENAI_BASE_URL` does not change the address of its built-in `openai` provider.
 This page was tested with Oh My Pi 18.1.21 against the
-[Getting Started](../getting_started.md#server-path) server on `http://localhost:4000`
+[local evaluation](../operations/local_evaluation.md) server on `http://localhost:4000`
 with route id `switchyard`.
 
 ## Configure
@@ -72,7 +72,7 @@ The checks in [Use Switchyard with pi](pi.md#check-the-routing) work the same wa
 `omp`. On the Chat Completions and Responses APIs, `omp` sends no session header for a
 custom provider, so the routing log records `"session_id": null`. Routes with
 `classify_trigger = "user_turn"` or `"new_session"`, advisor budgets, and the stage
-router's `capable_hold_turns` then treat each request as its own session. If you need
+router's `hold_turns` then treat each request as its own session. If you need
 per-session routing, use `anthropic-messages`. On that API `omp` sends the
 `X-Claude-Code-Session-Id` header, which Switchyard reads as the session id.
 

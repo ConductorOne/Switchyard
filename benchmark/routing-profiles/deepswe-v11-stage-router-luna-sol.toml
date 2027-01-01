@@ -38,7 +38,7 @@
 # a local configuration reference.
 #
 # Run:
-#   switchyard-server --config benchmark/routing-profiles/deepswe-v11-stage-router-luna-sol.toml --port 4000
+#   switchyard-server --config benchmark/routing-profiles/deepswe-v11-stage-router-luna-sol.toml --host 0.0.0.0 --port 4000
 # See benchmark/README.md, section "DeepSWE v1.1", for the Pier command.
 
 schema_version = 1
@@ -64,7 +64,7 @@ efficient_target = "efficient"
 picker = "efficient_first"
 confidence_threshold = 0.5
 recent_turn_window = 5
-capable_hold_turns = 2
+hold_turns = 2
 
 [routes.switchyard.handoff_notes]
 escalation_note = "[router-guidance] The router escalated this turn from the efficient tier. Reassess the current repository state, identify the highest-leverage next step, and drive the task to a verified solution."

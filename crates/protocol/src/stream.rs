@@ -358,12 +358,24 @@ fn push_checked_chunk(
         LlmResponseChunk::StreamError { message } => Err(LlmClientError::UpstreamHttp {
             status: MID_STREAM_UPSTREAM_STATUS,
             body: message,
+            headers: Box::default(),
         }),
         chunk => {
             accumulator.push(chunk);
             Ok(())
         }
     }
+}
+
+/// The kind of content identified by a streaming block boundary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ContentBlockKind {
+    /// Assistant text.
+    Text,
+    /// Reasoning text, signature, or encrypted data.
+    Reasoning,
+    /// A client tool call and its arguments.
+    ToolCall,
 }
 
 /// One provider-neutral streaming response chunk.
@@ -375,6 +387,20 @@ pub enum LlmResponseChunk {
         id: Option<String>,
         /// Model reported by the provider.
         model: Option<String>,
+    },
+    /// Opens a block when the provider announces it. A delta can also open a block.
+    ContentBlockStart {
+        /// Content carried by the following deltas.
+        kind: ContentBlockKind,
+        /// Source index shared with the block's deltas.
+        index: usize,
+    },
+    /// Closes one block after its last delta. Message end closes any remaining blocks.
+    ContentBlockStop {
+        /// Content kind distinguishes text and tools that share an index.
+        kind: ContentBlockKind,
+        /// Source index shared with the block's deltas.
+        index: usize,
     },
     /// Adds text to one output index.
     TextDelta {
@@ -634,6 +660,8 @@ impl ResponseAccumulator {
                     self.model = model;
                 }
             }
+            LlmResponseChunk::ContentBlockStart { .. }
+            | LlmResponseChunk::ContentBlockStop { .. } => {}
             LlmResponseChunk::TextDelta { text, .. } => self.text.push_str(&text),
             LlmResponseChunk::TextDone { text, .. } => {
                 if self.text.is_empty() {
@@ -826,7 +854,9 @@ fn stop_reason_from_str(reason: Option<&str>) -> StopReason {
         // Anthropic spells a content-policy stop `refusal`; the buffered codec
         // already maps it (anthropic/buffered.rs, map_anthropic_stop_reason).
         Some("content_filter" | "refusal") => StopReason::ContentFilter,
-        Some("stop" | "end_turn" | "stop_sequence") | None => StopReason::EndTurn,
+        Some("stop" | "end_turn") | None => StopReason::EndTurn,
+        Some("stop_sequence") => StopReason::StopSequence,
+        Some("error") => StopReason::Error,
         Some(_) => StopReason::Unknown,
     }
 }
@@ -896,6 +926,8 @@ mod tests {
             ("refusal", StopReason::ContentFilter),
             ("stop", StopReason::EndTurn),
             ("end_turn", StopReason::EndTurn),
+            ("stop_sequence", StopReason::StopSequence),
+            ("error", StopReason::Error),
         ] {
             let agg = fold(vec![LlmResponseChunk::MessageStop {
                 reason: Some(reason.to_string()),

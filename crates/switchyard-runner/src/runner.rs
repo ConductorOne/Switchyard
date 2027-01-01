@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use libsy::RoutingOutcome;
 use serde_json::Value;
+use switchyard_costs::Pricing;
 use switchyard_llm_client::TranslatingLlmClient;
 use switchyard_protocol::{ModelId, WireFormat};
 
@@ -17,6 +18,7 @@ use crate::config;
 use crate::{ModelCapabilities, Route, RunnerError};
 
 /// Immutable named route table.
+#[derive(Clone)]
 pub struct Runner {
     routes: Vec<(ModelId, Route)>,
     fallback_base_url: Option<String>,
@@ -29,12 +31,15 @@ pub struct ModelInfo<'a> {
     pub id: &'a ModelId,
     pub algorithm: &'a str,
     pub capabilities: ModelCapabilities,
+    pub config_toml: Option<&'a str>,
 }
 
 /// Fully resolved routing decision.
 pub struct DecisionDescription {
     pub selected: DecisionTarget,
     pub fallbacks: Vec<DecisionTarget>,
+    /// Metadata the algorithm attached to the routing outcome, if any.
+    pub metadata: Option<libsy::OutcomeMetadata>,
 }
 
 /// Non-secret configured target details returned by the decision endpoint.
@@ -45,8 +50,13 @@ pub struct DecisionTarget {
     pub format: WireFormat,
     pub base_url: String,
     pub extra_body: BTreeMap<String, Value>,
+    /// Effort the target forces, so a caller that dispatches the call itself can apply it.
+    pub reasoning_effort: Option<String>,
+    /// Rewrites caller effort when a decision consumer dispatches the request.
+    pub reasoning_effort_map: BTreeMap<String, String>,
 }
 
+#[derive(Clone)]
 pub(crate) struct ModelPropertiesProbe {
     pub(crate) model: ModelId,
     pub(crate) format: WireFormat,
@@ -110,12 +120,20 @@ impl Runner {
             .map(|(_, route)| route)
     }
 
+    /// Shares the deployment's rate table with its routing algorithms.
+    pub fn set_pricing(&mut self, pricing: Arc<Pricing>) {
+        for (_, route) in &mut self.routes {
+            route.set_pricing(Arc::clone(&pricing));
+        }
+    }
+
     /// Iterates over configured routes in caller-provided order.
     pub fn models(&self) -> impl Iterator<Item = ModelInfo<'_>> {
         self.routes.iter().map(|(id, route)| ModelInfo {
             id,
             algorithm: route.algorithm_name(),
-            capabilities: route.capabilities(),
+            capabilities: route.capabilities().clone(),
+            config_toml: route.config_toml(),
         })
     }
 
@@ -163,6 +181,7 @@ impl Runner {
         Some(DecisionDescription {
             selected: resolve(model_ids.next()?)?,
             fallbacks: model_ids.map(resolve).collect::<Option<Vec<_>>>()?,
+            metadata: outcome.metadata.clone(),
         })
     }
 }

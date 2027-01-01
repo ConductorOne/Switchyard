@@ -39,3 +39,9 @@ fn encode_google_thought_signature(tool_call: &mut serde_json::Value, signature:
             serde_json::json!({"google": {"thought_signature": signature}});
     }
 }
+// Temperature range: 0.0..=2.0.
+// https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create
+pub(crate) const MAX_TEMPERATURE: f64 = 2.0;
+
+// https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create
+const MAX_STOP_SEQUENCES: usize = 4;

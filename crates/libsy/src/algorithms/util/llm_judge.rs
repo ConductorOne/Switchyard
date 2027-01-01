@@ -8,6 +8,7 @@
 //! the route.
 
 use std::marker::PhantomData;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use serde::de::DeserializeOwned;
@@ -29,6 +30,11 @@ use switchyard_protocol::{LlmClientError, Request, Response};
 
 /// Builds the classifier-specific message view presented to a structured judge.
 pub(crate) trait ClassifierInput: Send + Sync {
+    // Input limits must fail before judge execution so fail-open cannot bypass them.
+    fn validate_request(&self, _request: &Request) -> Result<()> {
+        Ok(())
+    }
+
     fn build_messages(&self, state: &State, request: &Request) -> Vec<Message>;
 }
 
@@ -107,6 +113,8 @@ impl VerdictDecoder for JsonSchemaDecoder {
 /// Runtime limits shared by structured classifier judges.
 pub(crate) struct JudgeRuntimeConfig {
     max_output_tokens: u64,
+    /// Whole-consultation bound the route places on its judge.
+    deadline_ms: Option<u64>,
 }
 
 impl JudgeRuntimeConfig {
@@ -116,7 +124,25 @@ impl JudgeRuntimeConfig {
                 message: "max_output_tokens must be at least 1".to_string(),
             });
         }
-        Ok(Self { max_output_tokens })
+        Ok(Self {
+            max_output_tokens,
+            deadline_ms: None,
+        })
+    }
+
+    /// Bounds the whole judge consultation — the model call and the response drain — not
+    /// only the HTTP call. A `0` deadline is a configuration error, not "unbounded".
+    pub(crate) fn with_deadline_ms(mut self, deadline_ms: Option<u64>) -> Result<Self> {
+        match deadline_ms {
+            None => {}
+            Some(0) => {
+                return Err(LibsyError::AlgorithmError {
+                    message: "judge_deadline_ms must be at least 1".to_string(),
+                });
+            }
+            Some(deadline_ms) => self.deadline_ms = Some(deadline_ms),
+        }
+        Ok(self)
     }
 }
 
@@ -156,6 +182,10 @@ where
 {
     type Verdict = D::Verdict;
 
+    fn validate_request(&self, request: &Request) -> Result<()> {
+        self.input.validate_request(request)
+    }
+
     fn build_request(&self, state: &State, request: &Request) -> Request {
         let messages = self.input.build_messages(state, request);
         Request {
@@ -179,6 +209,10 @@ where
         }
     }
 
+    fn deadline_ms(&self) -> Option<u64> {
+        self.runtime.deadline_ms
+    }
+
     fn parse(&self, response: &AggLlmResponse) -> Result<Self::Verdict> {
         self.decoder.decode(response, &self.contract)
     }
@@ -192,7 +226,18 @@ where
 pub trait Judge: Send + Sync {
     type Verdict: DeserializeOwned + Send + Sync;
 
+    /// Reject invalid input before calling the judge or applying verdict fallback.
+    fn validate_request(&self, _request: &Request) -> Result<()> {
+        Ok(())
+    }
+
     fn build_request(&self, state: &State, request: &Request) -> Request;
+
+    /// Whole-consultation bound in milliseconds the classifier enforces around the judge
+    /// call and its response drain. `None` leaves the consultation unbounded.
+    fn deadline_ms(&self) -> Option<u64> {
+        None
+    }
 
     fn parse(&self, response: &AggLlmResponse) -> Result<Self::Verdict> {
         parse_json_verdict(response)
@@ -229,6 +274,7 @@ where
     judge: J,
     policy: P,
     recover_errors: bool,
+    strict_verdicts: bool,
     evidence: Option<EvidenceFn<J::Verdict, P>>,
 }
 
@@ -243,6 +289,7 @@ where
             judge,
             policy,
             recover_errors: false,
+            strict_verdicts: false,
             evidence: None,
         }
     }
@@ -250,6 +297,12 @@ where
     /// Lets the judge policy recover from client failures, including deadlines.
     pub(crate) fn with_error_recovery(mut self, enabled: bool) -> Self {
         self.recover_errors = enabled;
+        self
+    }
+
+    /// Rejects invalid or unreadable judge replies instead of falling back to the policy default.
+    pub(crate) fn with_strict_verdicts(mut self, enabled: bool) -> Self {
+        self.strict_verdicts = enabled;
         self
     }
 
@@ -263,10 +316,15 @@ where
     /// `error` must already be redacted: `LlmClientError::UpstreamHttp`'s `Display` interpolates
     /// the raw upstream body, which can quote the conversation back. Callers pass a
     /// `robustness::safe_*` summary rather than the error itself.
-    fn report_fail_open(&self, driver: &Driver, error: String, reason: &'static str) {
+    fn report_fail_open(
+        &self,
+        driver: &Driver,
+        error: String,
+        reason: &'static str,
+    ) -> &'static str {
         let judge_target = driver
             .first_model_for(&Category::Judge)
-            .map(|c| c.as_str())
+            .map(|c| driver.provider_model(c).as_str())
             .unwrap_or("missing");
         tracing::warn!(
             target: "libsy",
@@ -276,6 +334,7 @@ where
             "judge verdict unavailable; routing without one"
         );
         self.record_fail_open(driver, judge_target, reason);
+        reason
     }
 
     /// Counts a fail-open. Evidence is added only for evidence-enabled judges and never
@@ -290,97 +349,166 @@ where
         }
     }
 
-    /// Consults the judge, yielding `None` when it is unavailable or unintelligible.
-    ///
-    /// A judge is an optimization, not a dependency: failing the caller's request because the
-    /// judge is down would be worse than routing without it. Errors delivered by the host and
-    /// invalid verdicts are logged and folded into `None` for the policy's fallback branch;
-    /// a closed driver stream is folded too, and the algorithm's next driver call surfaces
-    /// it, so nothing is masked. The HTTP driver delivers client errors here when error
-    /// recovery is enabled; otherwise it stops the run.
-    ///
-    /// An unusable reply is reported to the host here. A parsed verdict comes back with the
-    /// handle for that report, because only the policy can say whether it was usable.
+    /// Consults the judge, retaining a bounded reason when a consultation fails open.
+    /// The deadline covers both the model call and response drain. Deadline errors
+    /// stop the run when recovery is disabled.
     pub(crate) async fn verdict(
         &self,
         state: &mut State,
         request: &Request,
         driver: &Driver,
         judge_models: &[ModelId],
-    ) -> Option<(J::Verdict, CallAssessor)> {
-        let judge_model = judge_models.first()?.as_str();
+    ) -> Result<std::result::Result<(J::Verdict, CallAssessor), &'static str>> {
+        let judge_model = judge_models.first().ok_or(LibsyError::NoTargets)?.as_str();
 
         tracing::info!(target = judge_model, "consulting llm judge");
         let judge_request = self.judge.build_request(state, request);
         let requested_max_output_tokens = judge_request.llm_request.output.max_output_tokens;
-        let (response, assessor) = driver
-            .call_model_assessed(judge_request, judge_models.to_vec(), self.recover_errors)
-            .await
-            .inspect_err(|error| {
-                self.report_fail_open(driver, safe_error_summary(error), libsy_error_reason(error));
-            })
-            .ok()?;
-        let aggregate = response.llm_response.into_agg().await.inspect_err(|error| {
-            self.report_fail_open(driver, safe_client_error(error), client_error_reason(error));
-        });
-        let Ok(aggregate) = aggregate else {
-            assessor.report(CallAssessment::Unusable {
-                reason: "response_error",
-            });
-            return None;
+        let consult = async {
+            let (response, assessor) = match driver
+                .call_model_assessed(judge_request, judge_models.to_vec(), self.recover_errors)
+                .await
+            {
+                Ok(response) => response,
+                Err(error) if !self.recover_errors => return Err(error),
+                Err(error) => {
+                    return Ok(Err(self.report_fail_open(
+                        driver,
+                        safe_error_summary(&error),
+                        libsy_error_reason(&error),
+                    )));
+                }
+            };
+            let aggregate = match response.llm_response.into_agg().await {
+                Ok(aggregate) => aggregate,
+                Err(error) => {
+                    assessor.report(CallAssessment::Unusable {
+                        reason: "response_error",
+                    });
+                    if self.strict_verdicts {
+                        return Err(LibsyError::invalid_decision(
+                            judge_models[0].clone(),
+                            safe_client_error(&error),
+                        ));
+                    }
+                    return Ok(Err(self.report_fail_open(
+                        driver,
+                        safe_client_error(&error),
+                        client_error_reason(&error),
+                    )));
+                }
+            };
+            let verdict = {
+                let shape = ReplyShape::of(&aggregate);
+                match self.judge.parse(&aggregate) {
+                    Ok(verdict) => {
+                        tracing::info!(
+                            target: "libsy",
+                            judge_model,
+                            requested_max_output_tokens,
+                            stop_reason = shape.stop_reason,
+                            output_limit_reached = shape.output_limit_reached,
+                            input_tokens = shape.input_tokens,
+                            output_tokens = shape.output_tokens,
+                            reasoning_tokens = shape.reasoning_tokens,
+                            visible_chars = shape.visible_chars,
+                            reasoning_chars = shape.reasoning_chars,
+                            fenced = shape.fenced,
+                            "llm judge reply parsed"
+                        );
+                        Ok((verdict, assessor))
+                    }
+                    Err(_) => {
+                        let diagnosis = diagnose_parse(
+                            &completion_text(&aggregate),
+                            self.judge.response_schema(),
+                        );
+                        tracing::warn!(
+                            target: "libsy",
+                            judge_model,
+                            reason = "parse_error",
+                            reason_code = diagnosis.reason_code,
+                            json_category = diagnosis.json_category,
+                            json_line = diagnosis.json_line,
+                            json_column = diagnosis.json_column,
+                            top_level_keys = diagnosis.top_level_keys,
+                            missing_fields = %diagnosis.missing_fields,
+                            wrong_type_fields = %diagnosis.wrong_type_fields,
+                            unknown_key_count = diagnosis.unknown_key_count,
+                            requested_max_output_tokens,
+                            stop_reason = shape.stop_reason,
+                            output_limit_reached = shape.output_limit_reached,
+                            input_tokens = shape.input_tokens,
+                            output_tokens = shape.output_tokens,
+                            reasoning_tokens = shape.reasoning_tokens,
+                            visible_chars = shape.visible_chars,
+                            reasoning_chars = shape.reasoning_chars,
+                            fenced = shape.fenced,
+                            "judge verdict unavailable; routing without one"
+                        );
+                        self.record_fail_open(driver, judge_model, "parse_error");
+                        assessor.report(CallAssessment::Unusable {
+                            reason: diagnosis.reason_code,
+                        });
+                        if self.strict_verdicts {
+                            return Err(LibsyError::invalid_decision(
+                                judge_models[0].clone(),
+                                "classifier verdict did not match the expected schema",
+                            ));
+                        }
+                        Err("parse_error")
+                    }
+                }
+            };
+            Ok(verdict)
         };
-        let shape = ReplyShape::of(&aggregate);
-        match self.judge.parse(&aggregate) {
-            Ok(verdict) => {
-                tracing::info!(
-                    target: "libsy",
-                    judge_model,
-                    requested_max_output_tokens,
-                    stop_reason = shape.stop_reason,
-                    output_limit_reached = shape.output_limit_reached,
-                    input_tokens = shape.input_tokens,
-                    output_tokens = shape.output_tokens,
-                    reasoning_tokens = shape.reasoning_tokens,
-                    visible_chars = shape.visible_chars,
-                    reasoning_chars = shape.reasoning_chars,
-                    fenced = shape.fenced,
-                    "llm judge reply parsed"
-                );
-                Some((verdict, assessor))
+        let verdict = match self.judge.deadline_ms() {
+            None => consult.await?,
+            Some(deadline_ms) => {
+                match tokio::time::timeout(Duration::from_millis(deadline_ms), consult).await {
+                    Ok(verdict) => verdict?,
+                    Err(_) => {
+                        let error = format!(
+                            "judge consultation exceeded judge_deadline_ms of {deadline_ms}ms"
+                        );
+                        self.report_fail_open(driver, error.clone(), "deadline");
+                        if !self.recover_errors {
+                            return Err(LibsyError::client_call(
+                                ModelId::from(judge_model),
+                                LlmClientError::Timeout {
+                                    source: Box::new(std::io::Error::other(error)),
+                                },
+                            ));
+                        }
+                        Err("deadline")
+                    }
+                }
             }
-            Err(_) => {
-                let diagnosis =
-                    diagnose_parse(&completion_text(&aggregate), self.judge.response_schema());
-                tracing::warn!(
-                    target: "libsy",
-                    judge_model,
-                    reason = "parse_error",
-                    reason_code = diagnosis.reason_code,
-                    json_category = diagnosis.json_category,
-                    json_line = diagnosis.json_line,
-                    json_column = diagnosis.json_column,
-                    top_level_keys = diagnosis.top_level_keys,
-                    missing_fields = %diagnosis.missing_fields,
-                    wrong_type_fields = %diagnosis.wrong_type_fields,
-                    unknown_key_count = diagnosis.unknown_key_count,
-                    requested_max_output_tokens,
-                    stop_reason = shape.stop_reason,
-                    output_limit_reached = shape.output_limit_reached,
-                    input_tokens = shape.input_tokens,
-                    output_tokens = shape.output_tokens,
-                    reasoning_tokens = shape.reasoning_tokens,
-                    visible_chars = shape.visible_chars,
-                    reasoning_chars = shape.reasoning_chars,
-                    fenced = shape.fenced,
-                    "judge verdict unavailable; routing without one"
-                );
-                self.record_fail_open(driver, judge_model, "parse_error");
-                assessor.report(CallAssessment::Unusable {
-                    reason: diagnosis.reason_code,
-                });
-                None
+        };
+        Ok(verdict)
+    }
+
+    /// Classifies and records one judge consultation.
+    pub(crate) fn classify_verdict(
+        &self,
+        verdict: std::result::Result<&J::Verdict, &'static str>,
+        driver: &Driver,
+    ) -> Result<Classification> {
+        let classification = self.policy.to_classification(verdict.ok(), driver)?;
+        let evidence = self.evidence.and_then(|evidence| match verdict {
+            Ok(verdict) => evidence(&self.policy, Some(verdict)),
+            Err(reason) => Some(serde_json::json!({"source": "fail_open", "reason_code": reason})),
+        });
+        driver.record_judgment(classification.argmax(false)?, evidence.clone());
+        if let Some(evidence) = evidence {
+            match &classification {
+                Classification::Scores(scores) if !scores.is_empty() => {
+                    driver.set_evidence(evidence);
+                }
+                _ => driver.set_evidence_if_empty(evidence),
             }
         }
+        Ok(classification)
     }
 }
 
@@ -403,6 +531,7 @@ pub(crate) fn report_fail_open(judge_model: &str, error: String, reason: &'stati
 pub(crate) fn libsy_error_reason(error: &LibsyError) -> &'static str {
     match error {
         LibsyError::ClientCall { source, .. } => client_error_reason(source),
+        LibsyError::InvalidDecision { .. } => "invalid_verdict",
         _ => "call_error",
     }
 }
@@ -440,29 +569,22 @@ where
                 message: "no models available for category Judge".to_string(),
             });
         }
-        let (verdict, assessor) = self
-            .verdict(state, request, driver, judge_models)
-            .await
-            .unzip();
-        let classification = self.policy.to_classification(verdict.as_ref(), driver)?;
-        if let Some(assessor) = assessor {
+        self.judge.validate_request(request)?;
+        let verdict = self.verdict(state, request, driver, judge_models).await?;
+        let classification = self.classify_verdict(
+            verdict
+                .as_ref()
+                .map(|(verdict, _)| verdict)
+                .map_err(|reason| *reason),
+            driver,
+        )?;
+        if let Ok((_, assessor)) = verdict {
             assessor.report(match &classification {
                 Classification::Scores(scores) if !scores.is_empty() => CallAssessment::Usable,
                 _ => CallAssessment::Unusable {
                     reason: "verdict_rejected",
                 },
             });
-        }
-        if let Some(evidence) = self
-            .evidence
-            .and_then(|evidence| evidence(&self.policy, verdict.as_ref()))
-        {
-            match &classification {
-                Classification::Scores(scores) if !scores.is_empty() => {
-                    driver.set_evidence(evidence);
-                }
-                _ => driver.set_evidence_if_empty(evidence),
-            }
         }
         // A judge consultation is a side call, never the turn's answer.
         Ok((classification, None))
@@ -546,6 +668,7 @@ mod tests {
                 target: ModelId::from(target),
                 confidence: 1.0,
                 category: None,
+                target_locked: false,
             }]))
         }
     }
@@ -661,7 +784,7 @@ mod tests {
         }
     }
 
-    fn selected(classification: Classification) -> Result<ModelId> {
+    fn selected(classification: &Classification) -> Result<ModelId> {
         classification
             .argmax(false)?
             .map(|score| score.target)
@@ -672,7 +795,13 @@ mod tests {
 
     /// Serves the single offloaded judge call with `reply` through a standalone step receiver.
     async fn score_served_with(reply: Result<Response>) -> Result<ModelId> {
-        score_with(&classifier(), reply).await
+        score_with(
+            &classifier()
+                .with_error_recovery(true)
+                .with_evidence(|_, _| None),
+            reply,
+        )
+        .await
     }
 
     async fn score_with<J>(
@@ -683,7 +812,7 @@ mod tests {
         J: Judge<Verdict = TestVerdict>,
     {
         let (classification, _) = score_and_assess(classifier, reply).await?;
-        selected(classification)
+        selected(&classification)
     }
 
     /// Serves the judge call like [`score_with`] and returns what the judge reported about
@@ -712,6 +841,30 @@ mod tests {
         let (classification, assessment) =
             tokio::join!(classifier.score(&mut state, &mut request, &driver), serve);
         let (classification, _) = classification?;
+        let target = classification.argmax(false)?.map(|score| score.target);
+        driver
+            .finish(Ok(crate::RoutingOutcome::route_to(
+                target.clone().unwrap_or_else(|| ModelId::from("fallback")),
+                vec![],
+                request,
+            )))
+            .await?;
+        let Some(Ok(Step::Done(outcome))) = steps.next().await else {
+            panic!("missing outcome");
+        };
+        let judgments = outcome.metadata.expect("metadata").judgments;
+        assert_eq!(judgments.len(), 1);
+        if classifier.evidence.is_some()
+            && target.as_ref().is_some_and(|target| target == "no-verdict")
+        {
+            assert!(
+                judgments[0]
+                    .evidence
+                    .as_ref()
+                    .and_then(|evidence| evidence.get("reason_code"))
+                    .is_some()
+            );
+        }
         Ok((
             classification,
             assessment.map(|mut assessment| assessment.try_take()),
@@ -805,6 +958,7 @@ mod tests {
                 LlmClientError::UpstreamHttp {
                     status: StatusCode::INTERNAL_SERVER_ERROR,
                     body: "server error".to_string(),
+                    headers: Box::default(),
                 },
                 "upstream_5xx",
             ),
@@ -812,6 +966,7 @@ mod tests {
                 LlmClientError::UpstreamHttp {
                     status: StatusCode::FOUND,
                     body: "redirect".to_string(),
+                    headers: Box::default(),
                 },
                 "upstream_non_5xx",
             ),
@@ -1000,7 +1155,7 @@ mod tests {
     }
 
     async fn assessment_of(reply: Result<Response>) -> Option<AssessmentState> {
-        score_and_assess(&classifier(), reply)
+        score_and_assess(&classifier().with_error_recovery(true), reply)
             .await
             .expect("scoring")
             .1
@@ -1068,5 +1223,27 @@ mod tests {
             assessment_of(Err(error)).await,
             Some(AssessmentState::NotReported)
         );
+    }
+    #[test]
+    fn a_zero_judge_deadline_is_a_configuration_error() -> Result<()> {
+        assert!(
+            JudgeRuntimeConfig::new(16)?
+                .with_deadline_ms(Some(0))
+                .is_err(),
+            "judge_deadline_ms = 0 must be rejected, not read as unbounded"
+        );
+        assert_eq!(
+            JudgeRuntimeConfig::new(16)?
+                .with_deadline_ms(None)?
+                .deadline_ms,
+            None
+        );
+        assert_eq!(
+            JudgeRuntimeConfig::new(16)?
+                .with_deadline_ms(Some(250))?
+                .deadline_ms,
+            Some(250)
+        );
+        Ok(())
     }
 }

@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use crate::core::algorithm::Driver;
+use crate::core::algorithm::{AnswerSummary, Driver};
 use crate::core::state::State;
 use crate::{LibsyError, Result};
 use async_trait::async_trait;
@@ -18,6 +18,9 @@ pub struct Score {
     /// that category is what the turn falls through on failure. A decision made without
     /// a category leaves this `None`.
     pub category: Option<Category>,
+    /// A hold, recovery override, or assignment requires this target. Processors
+    /// cannot revise a locked pick. The host may still fall back if the call fails.
+    pub target_locked: bool,
 }
 
 /// A classifier's verdict for a request: a set of target [`Score`]s, flagged by how
@@ -91,6 +94,14 @@ pub trait Classifier: Send + Sync {
         request: &mut Request,
         driver: &Driver,
     ) -> Result<(Classification, Option<Response>)>;
+
+    /// Whether a stateful composition should request served-answer reports.
+    fn tracks_answers(&self) -> bool {
+        false
+    }
+
+    /// Folds the answer the host served for this session into the composition's state.
+    fn observe_answer(&self, _state: &mut State, _answer: AnswerSummary) {}
 }
 
 #[cfg(test)]
@@ -105,6 +116,7 @@ mod tests {
             target: ModelId::from(target),
             confidence,
             category: None,
+            target_locked: false,
         }
     }
 
@@ -197,6 +209,7 @@ mod tests {
                     target,
                     confidence: 1.0,
                     category: None,
+                    target_locked: false,
                 }]),
                 None,
             ))
@@ -242,6 +255,7 @@ mod tests {
                     target: ModelId::from("rewritten"),
                     confidence: 1.0,
                     category: None,
+                    target_locked: false,
                 }]),
                 None,
             ))

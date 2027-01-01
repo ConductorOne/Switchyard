@@ -77,6 +77,8 @@ fn chunk_kind(chunk: &LlmResponseChunk) -> &'static str {
         LlmResponseChunk::MessageStop { .. } => "message_stop",
         LlmResponseChunk::DecodeError { .. } => "decode_error",
         LlmResponseChunk::StreamError { .. } => "stream_error",
+        LlmResponseChunk::ContentBlockStart { .. } => "content_block_start",
+        LlmResponseChunk::ContentBlockStop { .. } => "content_block_stop",
     }
 }
 
@@ -478,6 +480,7 @@ fn codex_parity_fixture_needs_no_escape_hatches() -> TestResult {
     assert!(!blocks.iter().any(block_uses_escape_hatch));
     let request = LlmRequest {
         messages: vec![Message {
+            phase: None,
             role: Role::User,
             content: blocks.clone(),
         }],

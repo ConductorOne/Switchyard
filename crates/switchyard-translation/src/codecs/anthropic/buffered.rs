@@ -4,11 +4,14 @@
 //! Buffered codec for Anthropic Messages request and response JSON.
 
 use serde_json::{Map, Value, json};
+use switchyard_protocol::MAX_IR_TEMPERATURE;
 
+use super::{DEFAULT_TEMPERATURE, DEFAULT_TOP_P, MAX_TEMPERATURE};
 use crate::codecs::common::{
-    ANTHROPIC_REQUEST_KEY, is_anthropic_request, is_known_role_name, new_response_id,
-    provider_extensions, text_from_blocks,
+    anthropic_cache_control, decode_stop_sequences, is_anthropic_model, is_anthropic_request,
+    is_known_role_name, new_response_id, provider_extensions, scale_temperature, text_from_blocks,
 };
+use crate::codecs::media::{image_part, split_base64_data_uri};
 use crate::codecs::openai_chat::{decode_file_source, decode_image_source};
 use crate::codecs::structured_output::decode_openai_schema_enforcement;
 use crate::codecs::{
@@ -18,9 +21,10 @@ use crate::diagnostic::TranslationDiagnostic;
 use crate::error::{Result, TranslationError};
 use crate::format::{FormatId, WireFormat};
 use crate::llm::{
-    AggLlmResponse, ContentBlock, FileSource, ImageSource, InstructionBlock, LlmRequest,
-    MediaSource, Message, OutputParams, ProviderExtensions, ReasoningParams, ResponseOutput, Role,
-    SamplingParams, StopReason, Tool, ToolCall, ToolChoice, ToolDefinition, ToolResult, Usage,
+    ANTHROPIC_REQUEST_KEY, AggLlmResponse, ContentBlock, FileSource, ImageSource, InstructionBlock,
+    LlmRequest, MediaSource, Message, OutputParams, ProviderExtensions, ReasoningParams,
+    ResponseOutput, Role, SamplingParams, StopReason, Tool, ToolCall, ToolChoice, ToolDefinition,
+    ToolResult, Usage,
 };
 use crate::policy::{DeterministicIdPolicy, TranslationPolicy};
 use crate::util::{
@@ -29,7 +33,7 @@ use crate::util::{
     sanitize_anthropic_tool_use_id,
 };
 use crate::util::{
-    json_string, push_lossy, reject_responses_builtin_tool_item, stable_id, string_value,
+    json_string, push_lossy, reject_responses_native_input_item, stable_id, string_value,
     validate_request_capabilities,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -75,11 +79,15 @@ impl FormatCodec for AnthropicMessagesCodec {
                 .map(ToOwned::to_owned),
             output: OutputParams {
                 max_output_tokens,
+                stop_sequences: body.get("stop_sequences").and_then(decode_stop_sequences),
                 is_schema_enforced: response_format.as_ref().map(|_| true),
                 response_format,
             },
             sampling: SamplingParams {
-                temperature: body.get("temperature").and_then(Value::as_f64),
+                temperature: body
+                    .get("temperature")
+                    .and_then(Value::as_f64)
+                    .map(|value| scale_temperature(value, MAX_TEMPERATURE, MAX_IR_TEMPERATURE)),
                 top_p: body.get("top_p").and_then(Value::as_f64),
                 top_k: body.get("top_k").and_then(Value::as_i64),
             },
@@ -151,13 +159,10 @@ impl FormatCodec for AnthropicMessagesCodec {
                     &mut diagnostics,
                     policy,
                 )?;
-                request.messages.push(Message { role, content });
+                request.messages.push(Message::new(role, content));
             }
         }
-        request.tools = decode_anthropic_tools(body.get("tools"))
-            .into_iter()
-            .map(Tool::from)
-            .collect();
+        request.tools = decode_anthropic_tools(body.get("tools"));
         request.tool_choice = body.get("tool_choice").map(decode_anthropic_tool_choice);
         request.extensions.fields = provider_extensions(
             body,
@@ -168,6 +173,7 @@ impl FormatCodec for AnthropicMessagesCodec {
                 "tools",
                 "tool_choice",
                 "max_tokens",
+                "stop_sequences",
                 "temperature",
                 "top_p",
                 "top_k",
@@ -228,6 +234,13 @@ impl FormatCodec for AnthropicMessagesCodec {
             .instructions
             .iter()
             .flat_map(|instruction| instruction.content.iter())
+            .chain(
+                request
+                    .messages
+                    .iter()
+                    .filter(|message| matches!(message.role, Role::System | Role::Developer))
+                    .flat_map(|message| message.content.iter()),
+            )
             .filter_map(|block| match block {
                 ContentBlock::Text { text } | ContentBlock::Refusal { text } => Some(text.as_str()),
                 _ => None,
@@ -236,6 +249,34 @@ impl FormatCodec for AnthropicMessagesCodec {
             .join("\n\n");
         if !system_text.is_empty() {
             body.insert("system".to_string(), Value::String(system_text));
+        }
+        // Anthropic `system` is a text field, so other instruction content is dropped.
+        let instructions = request
+            .instructions
+            .iter()
+            .enumerate()
+            .map(|(index, block)| (block.role, &block.content, "instruction", index));
+        let inline = request
+            .messages
+            .iter()
+            .enumerate()
+            .filter(|(_, message)| matches!(message.role, Role::System | Role::Developer))
+            .map(|(index, message)| (message.role, &message.content, "message", index));
+        for (role, content, kind, index) in instructions.chain(inline) {
+            for block in content {
+                if !matches!(
+                    block,
+                    ContentBlock::Text { .. } | ContentBlock::Refusal { .. }
+                ) {
+                    push_lossy(
+                        &mut diagnostics,
+                        policy,
+                        format!(
+                            "Anthropic system prompt accepts only text; dropped non-text content from {role} {kind} {index}"
+                        ),
+                    )?;
+                }
+            }
         }
 
         body.insert(
@@ -272,7 +313,6 @@ impl FormatCodec for AnthropicMessagesCodec {
             for field in [
                 "inference_geo",
                 "service_tier",
-                "stop_sequences",
                 "metadata",
                 "cache_control",
                 "container",
@@ -284,25 +324,54 @@ impl FormatCodec for AnthropicMessagesCodec {
                     body.insert(field.to_string(), value.clone());
                 }
             }
-        }
-        if let Some(stop_sequences) =
-            anthropic_stop_sequences_from_extensions(&request.extensions.fields)
+        } else if is_anthropic_model(request.model.as_deref())
+            && let Some(cache_control) = anthropic_cache_control(request)
         {
-            body.entry("stop_sequences").or_insert(stop_sequences);
+            // Top-level `cache_control` (automatic caching) works on Amazon Bedrock too,
+            // despite older Anthropic docs claiming Bedrock rejects it.
+            body.insert("cache_control".to_string(), cache_control);
+        }
+        if let Some(stops) = &request.output.stop_sequences {
+            body.insert("stop_sequences".into(), json!(stops));
         }
         if let Some(max_tokens) = request.output.max_output_tokens {
             body.insert("max_tokens".to_string(), json!(max_tokens));
         } else {
             body.insert("max_tokens".to_string(), json!(64_000));
         }
-        if let Some(value) = request.sampling.temperature {
-            body.insert("temperature".to_string(), json!(value));
+        if let Some(value) = request
+            .sampling
+            .temperature
+            .map(|value| scale_temperature(value, MAX_IR_TEMPERATURE, MAX_TEMPERATURE))
+            && value != DEFAULT_TEMPERATURE
+        {
+            push_lossy(
+                &mut diagnostics,
+                policy,
+                format!(
+                    "deprecated temperature parameter with non-default value {value} is omitted from Anthropic Messages requests"
+                ),
+            )?;
         }
-        if let Some(value) = request.sampling.top_p {
-            body.insert("top_p".to_string(), json!(value));
+        if let Some(value) = request.sampling.top_p
+            && value != DEFAULT_TOP_P
+        {
+            push_lossy(
+                &mut diagnostics,
+                policy,
+                format!(
+                    "deprecated top_p parameter with non-default value {value} is omitted from Anthropic Messages requests"
+                ),
+            )?;
         }
         if let Some(value) = request.sampling.top_k {
-            body.insert("top_k".to_string(), json!(value));
+            push_lossy(
+                &mut diagnostics,
+                policy,
+                format!(
+                    "deprecated top_k parameter with value {value} is omitted from Anthropic Messages requests"
+                ),
+            )?;
         }
         if request.stream {
             body.insert("stream".to_string(), Value::Bool(true));
@@ -367,9 +436,15 @@ impl FormatCodec for AnthropicMessagesCodec {
                         index + 1,
                         &mut Vec::new(),
                         &TranslationPolicy::default(),
+                        false,
                     )?);
                 }
             }
+        }
+        if body.get("stop_reason").and_then(Value::as_str) == Some("refusal") {
+            content.push(ContentBlock::Refusal {
+                text: decode_anthropic_refusal(body.get("stop_details")),
+            });
         }
         if content.is_empty() {
             content.push(ContentBlock::Text {
@@ -407,6 +482,7 @@ impl FormatCodec for AnthropicMessagesCodec {
                         "model",
                         "content",
                         "stop_reason",
+                        "stop_details",
                         "usage",
                     ],
                 ),
@@ -426,25 +502,30 @@ impl FormatCodec for AnthropicMessagesCodec {
     fn encode_response(
         &self,
         response: &AggLlmResponse,
-        _policy: &TranslationPolicy,
+        policy: &TranslationPolicy,
     ) -> Result<EncodedResponse> {
         super::super::responses::validate_response_output(response, WireFormat::AnthropicMessages)?;
         if let Some(body) = exact_preserved_response(
             &response.preservation,
             WireFormat::AnthropicMessages,
-            _policy,
+            policy,
         ) {
             return Ok(EncodedResponse {
                 body,
                 diagnostics: Vec::new(),
             });
         }
+        let mut diagnostics = Vec::new();
         let output = response.first_output();
-        let content = output
-            .map(|output| encode_anthropic_content(&output.content))
+        let (content, refusal) = output
+            .map(|output| encode_anthropic_content(&output.content, &mut diagnostics, policy))
             .transpose()?
-            .unwrap_or_else(|| vec![json!({"type": "text", "text": ""})]);
-        let normalized_stop_reason = output.and_then(|output| output.stop_reason);
+            .unwrap_or_else(|| (vec![json!({"type": "text", "text": ""})], None));
+        let normalized_stop_reason = if refusal.is_some() {
+            Some(StopReason::ContentFilter)
+        } else {
+            output.and_then(|output| output.stop_reason)
+        };
         let body = json!({
             "id": response.id.clone().unwrap_or_else(|| new_response_id("msg")),
             "type": "message",
@@ -456,15 +537,13 @@ impl FormatCodec for AnthropicMessagesCodec {
                 .unwrap_or("end_turn"),
             "stop_sequence": Value::Null,
             "stop_details": normalized_stop_reason
-                .map(|reason| {
-                    anthropic_stop_details(reason, response.extensions.fields.get("stop_details"))
-                })
+                .map(|reason| anthropic_stop_details(reason, refusal.as_deref()))
                 .unwrap_or(Value::Null),
             "usage": encode_anthropic_usage(&response.usage),
         });
         Ok(EncodedResponse {
-            body: embed_preservation(body, &response.preservation, _policy),
-            diagnostics: Vec::new(),
+            body: embed_preservation(body, &response.preservation, policy),
+            diagnostics,
         })
     }
 }
@@ -576,8 +655,37 @@ fn strip_anthropic_unsupported_constraints(value: &mut Value) -> bool {
             for key in ["minimum", "maximum", "minLength", "maxLength"] {
                 removed |= object.remove(key).is_some();
             }
-            for value in object.values_mut() {
-                removed |= strip_anthropic_unsupported_constraints(value);
+            // Property/definition names and literal values are not schema keywords.
+            for (key, value) in object.iter_mut() {
+                match key.as_str() {
+                    "properties" | "patternProperties" | "$defs" | "definitions"
+                    | "dependentSchemas" | "dependencies" => {
+                        if let Value::Object(schemas) = value {
+                            for schema in schemas.values_mut() {
+                                removed |= strip_anthropic_unsupported_constraints(schema);
+                            }
+                        }
+                    }
+                    "items"
+                    | "additionalItems"
+                    | "prefixItems"
+                    | "contains"
+                    | "additionalProperties"
+                    | "unevaluatedItems"
+                    | "unevaluatedProperties"
+                    | "propertyNames"
+                    | "allOf"
+                    | "anyOf"
+                    | "oneOf"
+                    | "not"
+                    | "if"
+                    | "then"
+                    | "else"
+                    | "contentSchema" => {
+                        removed |= strip_anthropic_unsupported_constraints(value);
+                    }
+                    _ => {}
+                }
             }
             removed
         }
@@ -652,6 +760,7 @@ fn decode_anthropic_content(
                     generated_counter + index,
                     diagnostics,
                     policy,
+                    true,
                 )?);
             }
             if content.is_empty() {
@@ -674,7 +783,15 @@ fn decode_anthropic_content_block(
     generated_counter: usize,
     _diagnostics: &mut Vec<TranslationDiagnostic>,
     policy: &TranslationPolicy,
+    is_request: bool,
 ) -> Result<Vec<ContentBlock>> {
+    let decode_tool_id = |id: &str| {
+        if is_request {
+            desanitize_anthropic_tool_use_id(id)
+        } else {
+            id.to_string()
+        }
+    };
     Ok(match block.get("type").and_then(Value::as_str) {
         Some("text") => vec![ContentBlock::Text {
             text: block
@@ -702,7 +819,7 @@ fn decode_anthropic_content_block(
                 .get("id")
                 .and_then(Value::as_str)
                 .filter(|id| !id.is_empty())
-                .map(desanitize_anthropic_tool_use_id)
+                .map(decode_tool_id)
                 .unwrap_or_else(|| match &policy.deterministic_ids {
                     DeterministicIdPolicy::GenerateStable { prefix } => {
                         stable_id(prefix, generated_counter)
@@ -721,13 +838,16 @@ fn decode_anthropic_content_block(
             tool_call_id: block
                 .get("tool_use_id")
                 .and_then(Value::as_str)
-                .map(desanitize_anthropic_tool_use_id)
+                .map(decode_tool_id)
                 .unwrap_or_default(),
             content: decode_tool_result_content(block.get("content").unwrap_or(&Value::Null)),
             is_error: block.get("is_error").and_then(Value::as_bool),
         })],
         Some("image") => vec![ContentBlock::Image {
             source: ImageSource::Raw(Value::Object(block.clone())),
+        }],
+        Some("video") => vec![ContentBlock::Video {
+            source: crate::codecs::media::decode_video_source(block),
         }],
         Some("input_image") | Some("image_url") => decode_image_source(block)
             .map(|source| vec![ContentBlock::Image { source }])
@@ -791,25 +911,37 @@ fn decode_anthropic_file_source(block: &Map<String, Value>) -> FileSource {
 }
 
 // Decodes Anthropic tool definitions into normalized tool definitions.
-fn decode_anthropic_tools(value: Option<&Value>) -> Vec<ToolDefinition> {
+fn decode_anthropic_tools(value: Option<&Value>) -> Vec<Tool> {
     value
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
         .filter_map(Value::as_object)
         .filter_map(|tool| {
+            if tool
+                .get("type")
+                .and_then(Value::as_str)
+                .is_some_and(|kind| kind != "custom")
+            {
+                return Some(Tool::Provider {
+                    provider: WireFormat::AnthropicMessages.into(),
+                    raw: Value::Object(tool.clone()),
+                });
+            }
             let name = tool.get("name").and_then(Value::as_str)?.to_string();
-            (!name.is_empty()).then(|| ToolDefinition {
-                name,
-                description: tool
-                    .get("description")
-                    .and_then(Value::as_str)
-                    .map(ToOwned::to_owned),
-                parameters: tool
-                    .get("input_schema")
-                    .cloned()
-                    .unwrap_or_else(|| json!({})),
-                strict: tool.get("strict").and_then(Value::as_bool),
+            (!name.is_empty()).then(|| {
+                Tool::Function(ToolDefinition {
+                    name,
+                    description: tool
+                        .get("description")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned),
+                    parameters: tool
+                        .get("input_schema")
+                        .cloned()
+                        .unwrap_or_else(|| json!({})),
+                    strict: tool.get("strict").and_then(Value::as_bool),
+                })
             })
         })
         .collect()
@@ -879,6 +1011,11 @@ fn encode_anthropic_messages(
     let mut index = 0;
 
     while let Some(message) = messages.get(index) {
+        // Inline instructions are emitted in the top-level system field.
+        if matches!(message.role, Role::System | Role::Developer) {
+            index += 1;
+            continue;
+        }
         if !message_is_tool_result_only(message) {
             encoded.push(encode_anthropic_message(message, diagnostics, policy)?);
             index += 1;
@@ -887,6 +1024,10 @@ fn encode_anthropic_messages(
 
         let mut content = Vec::new();
         while let Some(tool_message) = messages.get(index) {
+            if matches!(tool_message.role, Role::System | Role::Developer) {
+                index += 1;
+                continue;
+            }
             if !message_is_tool_result_only(tool_message) {
                 break;
             }
@@ -901,15 +1042,6 @@ fn encode_anthropic_messages(
     }
 
     Ok(encoded)
-}
-
-// Maps preserved OpenAI-style stop extensions to Anthropic stop sequences.
-fn anthropic_stop_sequences_from_extensions(extensions: &Map<String, Value>) -> Option<Value> {
-    match extensions.get("stop") {
-        Some(Value::String(stop)) => Some(json!([stop])),
-        Some(Value::Array(stops)) => Some(Value::Array(stops.clone())),
-        _ => None,
-    }
 }
 
 // Checks whether a message contains only tool-result blocks.
@@ -930,10 +1062,10 @@ fn encode_anthropic_content_with_policy(
 ) -> Result<Vec<Value>> {
     let mut blocks = Vec::new();
     for block in content {
-        crate::codecs::openai_media::validate_media(block, WireFormat::AnthropicMessages)?;
+        crate::codecs::media::validate_media(block, WireFormat::AnthropicMessages)?;
         match block {
             ContentBlock::Unknown { provider, raw } => {
-                reject_responses_builtin_tool_item(provider, raw, WireFormat::AnthropicMessages)?;
+                reject_responses_native_input_item(provider, raw, WireFormat::AnthropicMessages)?;
                 push_lossy(
                     diagnostics,
                     policy,
@@ -1019,21 +1151,56 @@ fn encode_anthropic_file(source: &FileSource) -> Result<Value> {
     }
 }
 
-// Encodes content without producing diagnostics for response paths.
-fn encode_anthropic_content(content: &[ContentBlock]) -> Result<Vec<Value>> {
+// Encodes response content while honoring the lossy-conversion policy.
+fn encode_anthropic_content(
+    content: &[ContentBlock],
+    diagnostics: &mut Vec<TranslationDiagnostic>,
+    policy: &TranslationPolicy,
+) -> Result<(Vec<Value>, Option<String>)> {
     let mut blocks = Vec::new();
+    let mut refusal = None::<String>;
     for block in content {
-        crate::codecs::openai_media::validate_media(block, WireFormat::AnthropicMessages)?;
-        blocks.extend(encode_one_anthropic_response_block(block)?);
+        crate::codecs::media::validate_media(block, WireFormat::AnthropicMessages)?;
+        if let ContentBlock::Refusal { text } = block {
+            refusal.get_or_insert_with(String::new).push_str(text);
+        } else {
+            blocks.extend(encode_one_anthropic_response_block(
+                block,
+                diagnostics,
+                policy,
+            )?);
+        }
     }
-    if blocks.is_empty() {
+    if blocks.is_empty() && refusal.is_none() {
         blocks.push(json!({"type": "text", "text": ""}));
     }
-    Ok(blocks)
+    Ok((blocks, refusal))
 }
 
 // Encodes response content, where synthetic reasoning may be shown to clients.
-fn encode_one_anthropic_response_block(block: &ContentBlock) -> Result<Vec<Value>> {
+fn encode_one_anthropic_response_block(
+    block: &ContentBlock,
+    diagnostics: &mut Vec<TranslationDiagnostic>,
+    policy: &TranslationPolicy,
+) -> Result<Vec<Value>> {
+    if let ContentBlock::Unknown { provider, raw } = block
+        && super::super::responses::is_hosted_output_block(provider, raw)
+    {
+        push_lossy(
+            diagnostics,
+            policy,
+            "Responses hosted output item omitted from Anthropic Messages",
+        )?;
+        return Ok(Vec::new());
+    }
+    if let ContentBlock::Unknown { provider, raw } = block
+        && provider.as_str() == WireFormat::AmazonConverse.as_str()
+        && let Some(data) = raw
+            .pointer("/reasoningContent/redactedContent")
+            .and_then(Value::as_str)
+    {
+        return Ok(vec![json!({"type": "redacted_thinking", "data": data})]);
+    }
     match block {
         ContentBlock::Reasoning {
             text,
@@ -1096,13 +1263,7 @@ fn encode_one_anthropic_block(block: &ContentBlock) -> Result<Vec<Value>> {
             vec![item]
         }
         ContentBlock::Image { source } => vec![match source {
-            ImageSource::Url { url, .. } => match split_base64_data_uri(url) {
-                Some((media_type, data)) => json!({
-                    "type": "image",
-                    "source": {"type": "base64", "media_type": media_type, "data": data},
-                }),
-                None => json!({"type": "image", "source": {"type": "url", "url": url}}),
-            },
+            ImageSource::Url { url, .. } => image_part(WireFormat::AnthropicMessages, url, None)?,
             ImageSource::Base64 { media_type, data } => json!({
                 "type": "image",
                 "source": {
@@ -1211,22 +1372,6 @@ fn document_media_type(filename: Option<&str>) -> &'static str {
     }
 }
 
-// Splits `data:<media type>[;<parameter>...];base64,<payload>`, the form OpenAI-compatible
-// clients use for inline images. A percent-encoded payload has to be decoded before it is
-// base64, and a data URI with no media type leaves Anthropic's `media_type` with nothing to
-// carry, so both keep the handling they had before and are relayed as-is.
-fn split_base64_data_uri(url: &str) -> Option<(&str, &str)> {
-    let (metadata, data) = url.strip_prefix("data:")?.split_once(',')?;
-    let parameters = metadata.strip_suffix(";base64")?;
-    let media_type = parameters
-        .split_once(';')
-        .map_or(parameters, |(media_type, _)| media_type);
-    if media_type.is_empty() || data.contains('%') {
-        return None;
-    }
-    Some((media_type, data))
-}
-
 // Anthropic requires `tool_use.input` to be object-shaped, while OpenAI and
 // Responses commonly carry function-call arguments as JSON strings.
 fn anthropic_tool_input(arguments: &Value) -> Value {
@@ -1251,15 +1396,27 @@ fn ensure_anthropic_tool_input_object(arguments: Value) -> Value {
 
 // Encodes normalized tool definitions into Anthropic tool JSON.
 fn encode_anthropic_tools(tools: &[Tool]) -> Result<Value> {
+    let mut names = std::collections::HashSet::new();
     Ok(Value::Array(
         tools
             .iter()
             .map(|tool| {
+                if let Tool::Provider { provider, raw } = tool
+                    && provider.as_str() == WireFormat::AnthropicMessages.as_str()
+                {
+                    return Ok(raw.clone());
+                }
                 let tool = tool.function().ok_or_else(|| {
                     TranslationError::LossyConversion(
                         "MCP and provider tool encoding is not implemented".into(),
                     )
                 })?;
+                if !names.insert(tool.name.as_str()) {
+                    return Err(TranslationError::InvalidValue {
+                        path: "$.tools".to_string(),
+                        message: format!("duplicate tool name: {:?}", tool.name),
+                    });
+                }
                 let mut item = json!({
                     "name": tool.name,
                     "description": tool.description.clone().unwrap_or_default(),
@@ -1298,6 +1455,7 @@ fn decode_anthropic_usage(value: Option<&Value>) -> Usage {
     let output_tokens = value.get("output_tokens").and_then(Value::as_u64);
     Usage {
         provider_cost: crate::codecs::common::provider_cost(value),
+        cost_details: crate::codecs::common::cost_details(value),
         input_tokens,
         cache: crate::codecs::common::cache_usage_details(
             value,
@@ -1338,6 +1496,21 @@ fn encode_anthropic_usage(usage: &Usage) -> Value {
     crate::codecs::common::encode_usage_metadata(value, usage)
 }
 
+// Anthropic refusal details: https://platform.claude.com/docs/en/build-with-claude/refusals-and-fallback
+pub(super) fn decode_anthropic_refusal(details: Option<&Value>) -> String {
+    let category = details
+        .and_then(|details| details.get("category"))
+        .and_then(Value::as_str);
+    let explanation = details
+        .and_then(|details| details.get("explanation"))
+        .and_then(Value::as_str);
+    match (category, explanation) {
+        (Some(category), Some(explanation)) => format!("{category}: {explanation}"),
+        (Some(text), None) | (None, Some(text)) => text.to_string(),
+        (None, None) => String::new(),
+    }
+}
+
 // Maps Anthropic stop reasons to normalized stop reasons.
 fn map_anthropic_stop_reason(reason: Option<&str>) -> StopReason {
     match reason {
@@ -1345,6 +1518,7 @@ fn map_anthropic_stop_reason(reason: Option<&str>) -> StopReason {
         Some("tool_use") => StopReason::ToolUse,
         Some("refusal") => StopReason::ContentFilter,
         Some("end_turn") | None => StopReason::EndTurn,
+        Some("stop_sequence") => StopReason::StopSequence,
         _ => StopReason::Unknown,
     }
 }
@@ -1356,28 +1530,20 @@ fn anthropic_stop_reason(reason: StopReason) -> &'static str {
         StopReason::ToolUse => "tool_use",
         StopReason::ContentFilter => "refusal",
         StopReason::EndTurn | StopReason::Error | StopReason::Unknown => "end_turn",
+        StopReason::StopSequence => "stop_sequence",
     }
 }
 
 // Emits the metadata object Anthropic pairs with a `refusal` stop reason.
 //
-// An Anthropic source keeps its `stop_details` in provider extensions, so replay that
-// object and preserve the named policy category and its explanation. Only a refusal
-// synthesized from a provider that reports no category falls back to the null form,
-// which Anthropic documents as the normal value for a refusal that maps to no named
-// category.
-fn anthropic_stop_details(reason: StopReason, source: Option<&Value>) -> Value {
+// The IR refusal text is opaque; a category prefix must not be parsed back out.
+fn anthropic_stop_details(reason: StopReason, explanation: Option<&str>) -> Value {
     match reason {
-        StopReason::ContentFilter => source
-            .filter(|details| !details.is_null())
-            .cloned()
-            .unwrap_or_else(|| {
-                json!({
-                    "type": "refusal",
-                    "category": Value::Null,
-                    "explanation": Value::Null,
-                })
-            }),
+        StopReason::ContentFilter => json!({
+            "type": "refusal",
+            "category": Value::Null,
+            "explanation": explanation,
+        }),
         _ => Value::Null,
     }
 }
