@@ -324,7 +324,7 @@ pub struct NativeAlgorithmCall {
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum Reply {
     Agg {
-        response: AggLlmResponse,
+        response: Box<AggLlmResponse>,
     },
     Stream,
     Decision {
@@ -427,7 +427,7 @@ impl NativeAlgorithmCall {
                 let metadata = call.request.metadata.clone();
                 call.respond(async {
                     let llm_response = match work.await? {
-                        Reply::Agg { response } => LlmResponse::Agg(response),
+                        Reply::Agg { response } => LlmResponse::Agg(*response),
                         Reply::Stream => {
                             let receiver = self.input.lock().take().ok_or_else(|| {
                                 LibsyError::client_call(
