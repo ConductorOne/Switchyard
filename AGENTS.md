@@ -11,7 +11,7 @@ Core components in `crates/`. These are layered:
 
 Support components (also in `crates/`):
 - `protocol`: Types shared between many components.
-- `switchyard-translation`: Convert between various JSON inference formats: OpenAI Chat Completions, OpenAI Responses and Anthropic Messages. We convert to/from a vendor neutral independent representation (IR). All the core components with with this IR.
+- `switchyard-translation`: Convert between various JSON inference formats: OpenAI Chat Completions, OpenAI Responses, Anthropic Messages, and Amazon Bedrock Converse. Converse supports buffered translation. We convert to/from a vendor neutral independent representation (IR). All the core components with with this IR. This is a translation tool, not a validation tool. Translation assumes that each request or response conforms to its source API’s schema. Unless explicitly documented, the library makes no guarantees about how malformed payloads are handled.
 
 Integrations:
 - `crates/switchyard-nemo-relay-plugin/`: Integrate with NeMo Relay.
@@ -24,6 +24,11 @@ Integrations:
 - Only say what something is not if it is essential to understanding. Never use negatives or opposites as a rhetorical flourish.
 - Be humble. Do not inflate claims.
 - Do not say what you would do unless asked.
+
+## Official documentation
+
+- Publish documentation about using, integrating, configuring, and understanding Switchyard's product and software.
+- Keep repository CI, documentation publishing, release procedures, and maintainer or agent workflows in contributor documentation or excluded internal docs, not in the official product documentation.
 
 ## Engineering guidance
 

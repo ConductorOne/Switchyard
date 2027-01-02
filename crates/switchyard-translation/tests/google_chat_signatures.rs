@@ -121,6 +121,7 @@ fn reconstructed_assistant_continuation_retains_signature_after_routing() -> Tes
     }), &policy)?.request;
     let output = response.first_output().expect("assistant output");
     request.messages.push(Message {
+        phase: None,
         role: output.role,
         content: output.content.clone(),
     });
@@ -335,11 +336,25 @@ fn non_chat_encodes_omit_google_signature_without_changing_foreign_reasoning() -
     for target in [
         WireFormat::AnthropicMessages,
         WireFormat::OpenAiResponses,
-        WireFormat::BedrockConverse,
+        WireFormat::AmazonConverse,
     ] {
-        let expected = engine.encode_response(target, &baseline, &policy)?.body;
-        let actual = engine.encode_response(target, &signed, &policy)?.body;
+        let mut expected = engine.encode_response(target, &baseline, &policy)?.body;
+        let mut actual = engine.encode_response(target, &signed, &policy)?.body;
         assert_no_google_signature(&actual);
+        // Generated response metadata is covered separately and can differ across encodes.
+        if target == WireFormat::OpenAiResponses {
+            for body in [&mut expected, &mut actual] {
+                body["created_at"] = Value::Null;
+                for item in body["output"]
+                    .as_array_mut()
+                    .ok_or("expected output array")?
+                {
+                    if item["type"] == "message" {
+                        item["id"] = Value::Null;
+                    }
+                }
+            }
+        }
         assert_eq!(
             actual, expected,
             "{target:?} reasoning must remain unchanged"
@@ -353,9 +368,18 @@ fn non_chat_encodes_omit_google_signature_without_changing_foreign_reasoning() -
         let request = |response: &AggLlmResponse| LlmRequest {
             model: Some("target-model".into()),
             messages: vec![Message {
+                phase: None,
                 role: response.outputs[0].role,
                 content: response.outputs[0].content.clone(),
             }],
+            tools: vec![switchyard_protocol::Tool::Function(
+                switchyard_protocol::ToolDefinition {
+                    name: "lookup".to_string(),
+                    description: None,
+                    parameters: json!({"type": "object"}),
+                    strict: None,
+                },
+            )],
             ..LlmRequest::default()
         };
         let expected = engine

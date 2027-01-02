@@ -116,7 +116,7 @@ fn scalar_and_extension_policy_edits_are_authoritative() -> TestResult {
     edited.model = Some("constrained-model".to_string());
     edited.stream = false;
     edited.output.max_output_tokens = Some(64);
-    edited.sampling.temperature = Some(0.25);
+    edited.sampling.temperature = Some(0.5);
     edited.reasoning.effort = None;
     edited.reasoning.raw = None;
     edited.extensions.fields.remove("context_management");
@@ -371,7 +371,10 @@ fn declared_restrictions_fail_even_when_lossy_conversion_is_allowed() -> TestRes
     let mut body = json!({"model": "source-model", "max_tokens": 64, "messages": [],
         "tools": [{"type": "future_tool", "opaque": true}]});
     let native = NativeAnthropicRequest::decode(&body, &TranslationPolicy::default())?;
-    assert!(native.request().tools.is_empty());
+    assert!(matches!(
+        native.request().tools.as_slice(),
+        [switchyard_protocol::Tool::Provider { .. }]
+    ));
     let mut policy = TranslationPolicy::default();
     policy.target_capabilities.supports_tools = Some(false);
     assert!(native.encode(native.request(), &policy).is_err());
@@ -398,18 +401,33 @@ fn native_body_is_not_carried_into_foreign_translation() -> TestResult {
             .encode_request(WireFormat::OpenAiChat, native.request(), &policy)
             .is_err()
     );
-    let body = json!({"model": "source-model", "max_tokens": 64,
+    let mut body = json!({"model": "source-model", "max_tokens": 64,
         "messages": [{"role": "user", "content": "hello"}],
         "future_request": {"opaque": true}, "context_management": {"opaque": true},
         "thinking": {"type": "enabled", "budget_tokens": 128}});
     let native = NativeAnthropicRequest::decode(&body, &policy)?;
+    assert!(
+        engine
+            .encode_request(WireFormat::AmazonConverse, native.request(), &policy)
+            .is_err()
+    );
+    body.as_object_mut().unwrap().remove("thinking");
+    let converse_native = NativeAnthropicRequest::decode(&body, &policy)?;
     for target in [
         WireFormat::OpenAiChat,
         WireFormat::OpenAiResponses,
-        WireFormat::BedrockConverse,
+        WireFormat::AmazonConverse,
     ] {
         let encoded = engine
-            .encode_request(target, native.request(), &policy)?
+            .encode_request(
+                target,
+                if target == WireFormat::AmazonConverse {
+                    converse_native.request()
+                } else {
+                    native.request()
+                },
+                &policy,
+            )?
             .body;
         assert!(encoded.get("future_request").is_none());
         assert!(encoded.get("context_management").is_none());

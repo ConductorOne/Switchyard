@@ -20,9 +20,6 @@ pub enum WireFormat {
     /// OpenAI Responses API.
     #[serde(rename = "openai_responses")]
     OpenAiResponses,
-    /// Amazon Bedrock Converse API.
-    #[serde(rename = "bedrock_converse")]
-    BedrockConverse,
     /// OpenAI-compatible Decisions API (`POST /v1/decisions`).
     #[serde(rename = "openai_decisions")]
     OpenAiDecisions,
@@ -32,19 +29,26 @@ pub enum WireFormat {
     /// Google Gemini / Vertex AI Decisions API (`POST /v1beta/decisions`).
     #[serde(rename = "gemini_decisions")]
     GeminiDecisions,
+    /// Amazon Bedrock Converse API.
+    #[serde(rename = "amazon_converse", alias = "bedrock_converse")]
+    AmazonConverse,
 }
 
 impl WireFormat {
+    /// Compatibility name for [`Self::AmazonConverse`].
+    #[allow(non_upper_case_globals)]
+    pub const BedrockConverse: Self = Self::AmazonConverse;
+
     /// Returns the stable string identifier for a built-in format.
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::OpenAiChat => "openai_chat",
             Self::AnthropicMessages => "anthropic_messages",
             Self::OpenAiResponses => "openai_responses",
-            Self::BedrockConverse => "bedrock_converse",
             Self::OpenAiDecisions => "openai_decisions",
             Self::TypesafeSystemOne => "typesafe_systemone",
             Self::GeminiDecisions => "gemini_decisions",
+            Self::AmazonConverse => "amazon_converse",
         }
     }
 }

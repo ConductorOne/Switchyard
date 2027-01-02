@@ -10,7 +10,7 @@ use super::{
     required_array, required_f64, required_str,
 };
 use crate::codecs::common::provider_extensions;
-use crate::codecs::openai_media::image_payload;
+use crate::codecs::media::image_payload;
 use crate::codecs::{
     DecodedRequest, DecodedResponse, EncodedRequest, EncodedResponse, FormatCodec,
 };
@@ -310,10 +310,7 @@ fn decode_input(input: Option<&Value>) -> Result<Vec<Message>> {
                         });
                     }
                 };
-                Ok(Message {
-                    role: Role::User,
-                    content,
-                })
+                Ok(Message::new(Role::User, content))
             })
             .collect(),
         Some(_) => Err(TranslationError::InvalidType {

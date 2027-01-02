@@ -201,7 +201,7 @@ fn same_format_replays_the_exact_body_with_the_routed_model() {
             .decode_request(format, &body, &policy)
             .unwrap()
             .request;
-        prepare_request_for_target(&mut request, &ModelId::from("vendor/routed"), None);
+        prepare_request_for_target(&mut request, &ModelId::from("vendor/routed"));
         let encoded = engine
             .encode_request(format, &request, &policy)
             .unwrap()

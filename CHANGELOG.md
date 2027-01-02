@@ -4,23 +4,58 @@ All notable changes to Switchyard are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.5.0]
 
 ### Added
 
-- **ConductorOne host integration** — provider-neutral native request/response
-  content, Bedrock Converse translation, and OpenAI reasoning-field provenance
-  remain available on top of the upstream 0.3 Rust APIs.
-- **Decision API translation** — `openai_decisions` (`POST /v1/decisions`) and
-  `typesafe_systemone` (`POST /v1/systemone`) codecs translate typed
-  predicate/choice/score questions and answers between the two formats. Decision
-  formats do not translate to conversation formats. `WireFormat` gains two
-  variants, so exhaustive matches need new arms.
-- **Typed routed-call failures** — embedders can classify provider failures with
-  `RoutedCallFailure` and `RoutingDisposition`; the disposition controls
-  candidate fallback without inferring policy from HTTP status. Exhausted
-  provider-target summaries retain attempted/bypassed counts and failure classes.
-- **VGR routing (planned for 0.4.0)** — adds `type = "vgr"` deployment routes
+- Stage and Composite can route across a pool of more than two models.
+- The Cost API tracks session spend by task phase.
+  [Cache-aware Stage routing](docs/routing_algorithms/stage_router_routing.md#cache-aware-switches)
+  is an opt-in alpha. Stage uses the Cost API to estimate the next call's
+  cost on the current and proposed models. It can skip a switch when losing
+  cached input would cost too much. Without usage history or pricing, Stage
+  keeps its original choice.
+- Amazon Bedrock Converse supports buffered and streaming translation.
+- Switchyard Sim can tune decision prompts and thresholds.
+- On Unix, the server can reload its configuration on `SIGHUP`.
+
+- Native Anthropic request edits retain opaque fields and redact debug output.
+- Decision codecs support OpenAI Decisions, TypeSafe System One, and Gemini Decisions.
+- Typed routed-call failures preserve retry advice, credential failure classes,
+  and bounded provider-target exhaustion summaries.
+
+### Fixed
+
+- Preserve tool call order, tool IDs and stop reasons across protocol conversions.
+- Keep intermediate Stage targets for the configured number of turns.
+- Include decision-only classifier calls in session costs.
+
+## [0.4.0]
+
+Switchyard 0.4.0 adds configurable routing profiles, application-controlled
+target requirements, and new ways to evaluate and embed routing. Review the
+API and configuration changes below before upgrading from 0.3.0.
+
+### Added
+
+- **Composite routing profiles** — configure separate Stage profiles for
+  efficient-first and capable-first routing. A classifier or decision model
+  selects the starting tier. The selected profile survives compaction. (#1176,
+  #1195, #1200)
+- **Target requirements** — applications can require target labels and retain
+  those requirements across turns of a task. The runner enforces matching
+  labels when selecting eligible targets. (#924, #926, #931, #1238)
+- **Library bindings** — Python exposes configured algorithm execution and
+  streaming translation. TypeScript adds configured execution and buffered
+  translation. Go adds native and WASM backends. (#1130, #1178, #1232,
+  #1234, #1235)
+- **Benchmark and tuning guides** — the public results link to the tested
+  DeepSWE Astra/Luna Plan/Execute profile and describe how to reproduce the
+  runs. (#1199, #1345, #1365, #1366)
+- **Host aborts** - The C ABI accepts an `abort` reply, and the Go binding adds
+  `Abort(err)` to stop routing when the host refuses a model or decision call,
+  even if the algorithm recovers from ordinary call failures.
+- **VGR routing** — adds `type = "vgr"` deployment routes
   and the `AlgorithmSpec::Vgr` variant. **Rust source-breaking change:** callers
   that match exhaustively on `AlgorithmSpec` must handle the new variant.
 - **Caller-owned routing state** - `Algorithm::run_stream` takes a `State` and
@@ -40,7 +75,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   **Host API change (source-breaking):** Rust uses `call.respond(work).await?`;
   Python uses `await call.respond(work)` and `await call.fail(error)`. Pass work
   before awaiting it. See the
-  [host integration guide](docs/getting_started.md#drive-the-algorithm).
+  [host integration guide](docs/reference/host_integration.md#serve-routing-time-calls).
   ([#948](https://github.com/NVIDIA-NeMo/Switchyard/pull/948))
 
 ### Fixed
@@ -62,6 +97,84 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Fork commit-message CI lints new fork-authored commits while excluding commits
   present in NVIDIA-NeMo/Switchyard `main`; upstream imports no longer fail the
   fork gate on historical upstream messages.
+
+### Changed
+
+- **Plan/Execute** now uses a Stage Router configuration. Migrate standalone
+  Plan/Execute configurations to a Stage profile. (#1204)
+- The standalone `switchyard-server` now binds to `127.0.0.1` by default.
+  Existing deployments that accept remote clients must add `--host 0.0.0.0`.
+  The provided Docker image and `dev-server/switchyard.service` set this explicitly.
+- **VGR escalates sooner after a tool error** - chat steps skip verification,
+  and steps typed as chat skip the efficient attempt (`chat_after_tool_error`).
+- **TypeScript composite stage profiles** - `CompositeRouter` options take
+  `stage.efficient_first` and `stage.capable_first` profiles in place of
+  `efficient_first_threshold`, `capable_first_threshold`, and
+  `efficient_hold_turns`. Each profile sets `threshold`, `recent_window`, holds,
+  and `capable_system_prompt`. `classifier.cutoff` sets the judge cutoff.
+  `Selection.systemPrompt` returns the routed prompt. Stage state keys gain a
+  `composite.profile_<n>.` prefix. State saved earlier keeps its tier and drops
+  its stage holds. The Pi example adds a planning prompt to capable-first turns.
+  **API and state change (breaking).**
+- **Simpler decision requests and routing question** — `DecisionRequest.context`
+  is renamed to `input`. Decision judges send the conversation messages as
+  `input`, with string instructions and a description for every choice. The
+  decision judge now asks whether to start with the `capable` or the `efficient` model.
+  The `cutoff` applies to the `capable` probability and defaults to `0.6`.
+  Decision settings drop `candidates`, `evidence`, and `criteria`; use
+  `choices` (`DecisionChoice` values) and `apply_cutoff_to` for a custom question. Routing evidence
+  reports `capable_score` and `capable_threshold`. Re-evaluate existing cutoffs.
+  **Config and API change (breaking).**
+- **Stage fallback-judge knobs that had no effect are now rejected** — a
+  `stage_router` route no longer loads with a `classifier.classify_trigger` other
+  than `every_request` or with `classifier.message_hash_fallback`. The stage
+  fallback judge runs on every ambiguous turn and retains no verdict, so these
+  keys did nothing. Composite routes, which own the judge trigger, are
+  unchanged. The server also warns at startup when
+  a route's two tiers name the same target, and when an `llm_classifier` route
+  that selects escalation mode through its `escalation` table carries capability
+  keys that mode ignores.
+
+### Removed
+
+- **Unused public Rust APIs** - these items had no callers outside their own
+  tests. **Rust source-breaking change** for code that used them:
+  - `switchyard-translation`: `StreamTranslationEngine`, `ProviderProfile`,
+    `util::is_truthy_string`, `util::compact_text_blocks`,
+    `encode_aggregated_response` and
+    `encode_aggregated_response_with_extensions`.
+  - `switchyard-llm-client`: `Backend::is_anthropic`,
+    `TranslatingLlmClient::call_rewrite_model_raw` and `RawResponse`. Decode
+    the request, call `call_rewrite_model`, and encode the response instead.
+  - `switchyard-protocol`: `prompt_text`.
+  - `switchyard-libsy`: `CompositeRouterConfig` and the single-stage
+    `CompositeRouter::new`. `CompositeRouter::new_with_profiles` is renamed
+    to `CompositeRouter::new`.
+- **`switchyard-skill-distillation` crate** - it had no implementors or callers
+  in the repository.
+
+### Fixed
+
+- Relay-managed routes preserve upstream HTTP error statuses. Upstream error
+  responses retain headers such as `Retry-After`. (#1316, #1323)
+- Translation preserves refusal details and streaming stop reasons. The Chat
+  request decoder rejects requests for more than one choice. (#1324, #1335,
+  #1350)
+- VGR falls back when a Chat tool call contains malformed arguments. (#1280)
+- **Windowed classifiers drop empty history turns** - with `recent_turn_window`
+  set, an assistant turn that holds only reasoning, as an OpenAI Chat message
+  with `reasoning_content` and no `content` decodes, is left out of the judge
+  request. Before, it reached the judge as an assistant message with empty text,
+  and an Anthropic Messages judge rejected the request with HTTP 400, which
+  failed the client request.
+- **Responses reasoning history reaches non-OpenAI targets** - the default
+  `responses_reasoning` is now `"auto"`. Targets other than OpenAI keep plaintext
+  reasoning `summary` and `content` in place, for any `store` value. Before, it
+  was removed, so models such as GLM lost their earlier reasoning. These targets
+  lose opaque `encrypted_content`, because its issuer is unknown. OpenAI targets
+  keep the previous behavior. **Rust source-breaking change:** callers that match
+  exhaustively on `ResponsesReasoningPolicy` must handle `Auto` and
+  `PreservePlaintext`.
 
 ## [0.3.0]
 

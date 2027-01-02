@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import os
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -19,6 +20,15 @@ RUNNER = ROOT / "benchmark/nemo_gym/run.sh"
 def _write_executable(path: Path, content: str) -> None:
     path.write_text(content, encoding="utf-8")
     path.chmod(0o755)
+
+
+def _free_port() -> int:
+    while True:
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = int(sock.getsockname()[1])
+        if port != 11000:
+            return port
 
 
 @pytest.fixture
@@ -56,6 +66,7 @@ fi
 route=""
 output=""
 previous=""
+[[ -n "${LITELLM_MASTER_KEY:-}" && "$*" != *"$LITELLM_MASTER_KEY"* ]] || exit 1
 for argument in "$@"; do
     if [[ "$previous" == "--model" ]]; then route="$argument"; fi
     if [[ "$previous" == "--output" ]]; then output="$argument"; fi
@@ -108,6 +119,7 @@ def stop(_number, _frame):
 
 signal.signal(signal.SIGINT, stop)
 signal.signal(signal.SIGTERM, stop)
+assert os.environ["LITELLM_MASTER_KEY"].startswith("sk-")
 with open(os.environ["EVENT_LOG"], "a", encoding="utf-8") as stream:
     stream.write(f"proxy_start:{os.getpid()}\\n")
 Path(os.environ["NEMO_GYM_LITELLM_RESULTS"], "proxy-ready").touch()
@@ -147,6 +159,7 @@ printf '%040d-dirty\\n' 2
                 gym_dir / "benchmarks/mmlu-redux/data/mmlu-redux_benchmark.jsonl"
             ),
             "FAKE_COMPARE_PATH": str(ROOT / "benchmark/nemo_gym/compare.py"),
+            "LITELLM_PORT": str(_free_port()),
             "REAL_PYTHON": sys.executable,
         }
     )
@@ -233,6 +246,7 @@ def test_success_uses_one_stock_proxy_for_fixed_and_routed(
         for flag in (
             "--benchmark mmlu-redux",
             "--model-type litellm_model",
+            "++policy_api_key=${oc.env:LITELLM_MASTER_KEY}",
             "--max-output-tokens 8192",
             "--limit 2",
             "--num-repeats 3",

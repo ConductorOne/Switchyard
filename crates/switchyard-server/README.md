@@ -1,8 +1,13 @@
 # switchyard-server
 
 `switchyard-server` exposes libsy algorithms through OpenAI Chat Completions, OpenAI Responses,
-and Anthropic Messages endpoints. A TOML file explicitly defines the LLM clients, targets, and
-algorithm routes served by the process.
+Anthropic Messages, and Amazon Bedrock Converse endpoints. A TOML file explicitly defines the
+LLM clients, targets, and algorithm routes served by the process.
+
+The standalone binary listens on `127.0.0.1` unless `--host` is set. Pass
+`--host 0.0.0.0` to accept remote clients. The provided Docker image and
+`dev-server/switchyard.service` opt into that address explicitly. A later
+`--host` argument overrides the container's default.
 
 ```toml
 # routes.toml
@@ -62,7 +67,7 @@ new = ["send_message"]
 ```bash
 export API_KEY="..."
 cargo install --locked switchyard-server
-switchyard-server --config routes.toml
+switchyard-server --config routes.toml --host 127.0.0.1
 ```
 
 Ctrl+C and Unix `SIGTERM` stop new connections and allow active requests to drain for up to
@@ -77,8 +82,8 @@ Target and route table names are local references. A target's `id` is the exact 
 upstream, and a route's `id` is the model clients send to select that algorithm.
 
 Each target references an entry under `llm_clients`. All configured clients use
-`TranslatingLlmClient`; supported formats are `openai_chat`, `openai_responses`, and
-`anthropic_messages`. Supported algorithms are `noop`, `random`, `passthrough`,
+`TranslatingLlmClient`; supported formats are `openai_chat`, `openai_responses`,
+`anthropic_messages`, and `amazon_converse`. Supported algorithms are `noop`, `random`, `passthrough`,
 `llm_classifier`, `stage_router`, [`auto`](../../docs/reference/toml_schema.md#auto),
 [`composite`](../../docs/routing_algorithms/composite_routing.md), and
 [`advisor`](../../docs/routing_algorithms/advisor_gate_routing.md).
@@ -90,13 +95,14 @@ secret itself. If omitted, the client sends no authentication.
 A client can set `forward_auth = true` instead of `api_key_env` to send the
 caller's credential to the configured upstream. OpenAI clients forward
 `authorization`, `chatgpt-account-id`, and `x-openai-fedramp`. Anthropic clients
-forward `authorization` or `x-api-key`. Enable this only when every forwarding
-client's `base_url` should receive the caller's login. Other application headers
+forward `authorization` or `x-api-key`. Converse clients forward the caller's bearer token in
+`authorization`. Enable this only when every forwarding client's `base_url` should receive
+the caller's login. Other application headers
 are preserved and may contain provider-specific credentials. A route's
-forwarding clients must use one credential family: all OpenAI formats or all
-`anthropic_messages`. The exception is one host that serves both formats, such
+forwarding clients must use one credential family (OpenAI, Anthropic, or Amazon Bedrock).
+The exception is one host that serves multiple formats, such
 as an LLM gateway that accepts each caller's gateway key on every endpoint: a
-route may mix the two families when all of its forwarding clients use the same
+route may mix families when all of its forwarding clients use the same
 scheme, host, and port. Such a route serves Chat Completions and Responses
 callers and forwards the caller's bearer token to every forwarding client.
 The server returns 400 to a caller whose API the route does not serve.
@@ -124,26 +130,56 @@ served model. The legacy `proxy_x_session_id` remains a fallback when no normali
 present. The endpoint returns `404` when the session has no records and is not registered when
 routing logging is disabled.
 
-The routing log saves each call's reported charge in USD. Add `--pricing-file prices.json`
-to estimate costs that the upstream does not report. The JSON maps served model IDs to rates
-in USD per million tokens:
+The routing log saves each call's reported charge in USD. When the upstream reports no
+charge, the server estimates it using [bundled rates](../switchyard-costs/prices.toml).
+A reported charge, including zero, takes precedence over the bundled rates.
+Bundled rates stay fixed until you install a version with updated rates.
+The table includes text-token rates for OpenAI, Claude, Gemini, and DeepSeek models, plus
+OpenRouter rates for other popular models. Model IDs match exactly, including provider
+prefixes; an unlisted ID has no estimated cost. Direct-provider and OpenRouter rates use
+separate IDs, such as `gemini-3.8-flash` and `google/gemini-3.8-flash`.
+Estimates exclude long-context and service-tier adjustments, OpenAI's 12-hour cache-write
+pricing, tool fees, and time-based cache storage. Each model has one rate at all times of
+day. Billed charges can differ when a gateway selects another provider or a promotion
+ends. The table lists the Gemini promotion end dates.
+Use `--pricing-file prices.toml` to replace the entire bundled table with your own rates.
+Cache-aware Stage routes also use this price table for their switch estimates.
+Use a `.toml` file with quoted served model IDs and rates in USD per million tokens:
 
-```json
-{"upstream/model":{"input":1,"output":5,"cache_read":0.1,"cache_write":2}}
+```toml
+["upstream/model"]
+input = 1
+output = 5
+cache_read = 0.1
+cache_write = 2
 ```
+
+The `.toml` extension check ignores case. Other filenames are read as JSON, so existing
+JSON overrides still work. TOML and JSON also accept groups of exact IDs that share
+one set of rates, as shown in the [pi guide](../../docs/integrations/pi.md#estimate-the-cost).
+The bundled table uses this grouped format and can be supplied to `--pricing-file`.
 
 Session stats include cost totals. Missing usage or rates leave cost unknown; `known_usd`
 keeps the priced subtotal and `total_usd` is null when any cost is unknown. Rates load once
-at startup, and saved costs do not change when prices change.
+at startup, and saved costs do not change when prices change. An unreadable or invalid
+`--pricing-file` stops startup; the server does not use bundled rates instead.
 
 The [pi guide](../../docs/integrations/pi.md#estimate-the-cost) explains how to supply
-rates for your own models. The menubar reads the same file through its `pricing_file`
-setting; its actual spending comes from recorded costs.
+rates for your own models. The desktop app uses the same bundled rates by default.
+For custom rates, point its `pricing_file` setting at the same TOML or JSON file as
+the server's `--pricing-file`. The desktop app totals these recorded costs, so its totals
+can differ from what your provider bills.
 
 Clients can send `x-switchyard-origin: codex-cli` (or another client label) to include an
 `origin` field in each routing record. Missing, empty, or non-text header values produce
 `"origin": null`. The value is supplied by the caller; it is not inferred from `User-Agent`.
 Older records without `origin` remain readable by the session stats endpoint.
+
+A child agent can share its parent's session ID. To tell their calls apart, records also include
+the agent identity from the request metadata: `agent_id`, `parent_agent_id`, `agent_kind`,
+`agent_role`, and `delegated` (`true` when the request carries delegated sub-agent work). When the client
+cannot identify its child agents, the record has `"subagent_identity_unsupported": true`. Each of
+these fields is left out when it is not set, so records without agent identity are unchanged.
 
 An `llm_classifier` route sends each task to `classifier_target` for a capability verdict, then
 routes to `weak_target` or `strong_target`. Beyond the three targets it accepts these keys; only
@@ -152,7 +188,8 @@ routes to `weak_target` or `strong_target`. Beyond the three targets it accepts 
 | Key | Default | Meaning |
 |---|---|---|
 | `base_threshold` | *required* | Lowest solve probability that routes a task to `weak_target`. Raise it to send less traffic to the weak model. |
-| `threshold_step` | `0.0` | Finite, non-negative amount added once for uncertain or unmatched verdicts and twice for unsupported verdicts. `base_threshold + 2 * threshold_step` must be at most `1`. |
+| `threshold_step` | `0.0` | Finite, non-negative amount added once for uncertain verdicts, `unmatched_steps` times for unmatched verdicts, and twice for unsupported verdicts. `base_threshold + 2 * threshold_step` must be at most `1`. |
+| `unmatched_steps` | `1` | Threshold steps for an unmatched verdict. `0`, `1`, or `2`; `2` treats it like unsupported. |
 | `classify_trigger` | `every_request` | When the judge runs. `every_request` judges every request including tool continuations, `user_turn` judges each new user message and holds that target across the tool calls between, `new_session` judges once and reuses that target for the session. |
 | `message_hash_fallback` | `false` | Extends affinity to clients that send no session header, keying on the first user message. Requires `classify_trigger = "new_session"` or `"user_turn"`. |
 
@@ -173,7 +210,8 @@ handoff notes, per-tier system prompts, and a capability-judge fallback are docu
 ## Model discovery
 
 `GET /v1/models` returns the standard `data` list and an empty Codex `models` list.
-Each entry reports the route's declared `tool_calling` and `vision` under `capabilities`.
+Each entry reports `tool_calling` and `vision` under `capabilities`. Omitted `tool_calling` appears as `true`; omitted `vision` appears as `false`.
+It reports `reasoning_levels` as the top-level `supported_reasoning_efforts` field. Omitted `reasoning_levels` appears as `null`.
 It reports the route's declared `context_window` as the top-level `context_length` field.
 OpenAI-compatible clients such as Oh My Pi read `context_length` when they build their
 model list from this endpoint. See
@@ -185,9 +223,11 @@ picker. Unknown aliases use Codex's generic defaults and do not receive Switchya
 route-specific context limits or tool settings.
 
 For registered routes, the server returns HTTP 400 before dispatch when a request
-contains inputs disabled by `vision = false`, `reasoning = false`, or
-`tool_calling = false`. OpenAI errors use the `unsupported_capability` code;
-Anthropic errors use `invalid_request_error`. Remove the unsupported input or select
+contains inputs disabled by `vision = false`, `reasoning_levels = []`, or
+`tool_calling = false`. It also returns HTTP 400 when a request sends a reasoning
+effort outside a non-empty `reasoning_levels` list. OpenAI errors for disabled
+capabilities use the `unsupported_capability` code; Anthropic errors and invalid
+reasoning efforts use `invalid_request_error`. Remove the unsupported input or select
 a compatible route. Explicit `true` and unset declarations do not restrict requests.
 
 Codex keeps its own model settings, so it may still send inputs that the server rejects.
@@ -275,7 +315,8 @@ rule to `~/.codex/rules/default.rules`. See Codex's
 [Agent approvals & security](https://learn.chatgpt.com/docs/agent-approvals-security)
 page.
 
-The installer, `scripts/linux/install.sh`, does not overwrite an existing
+The experimental desktop installer, `cargo desktop install`, which you run from
+`experimental/switchyard-desktop`, does not overwrite an existing
 `~/.switchyard/composite.toml`.
 If you installed Switchyard before this route was added, add the
 `[targets.reviewer]` and `[routes.codex_auto_review]` blocks to that file by
@@ -288,6 +329,8 @@ hand, then restart the server.
 | `POST` | `/v1/chat/completions` | OpenAI Chat Completions |
 | `POST` | `/v1/messages` | Anthropic Messages |
 | `POST` | `/v1/responses` | OpenAI Responses |
+| `POST` | `/model/{modelId}/converse` | Amazon Bedrock Converse |
+| `POST` | `/model/{modelId}/converse-stream` | ConverseStream with binary AWS EventStream framing |
 | `POST` | `/v1/decision` | Resolve selected and fallback targets without a post-routing answer call |
 | `POST` | `/v1/messages/count_tokens` | Token count from a route's Anthropic target |
 | `POST` | `/v1/responses/input_tokens` | Token count from a route's OpenAI Responses target |
@@ -300,8 +343,12 @@ hand, then restart the server.
 | `GET` | `/health` | Liveness |
 
 Requests name a route by its `id`, so `POST /v1/chat/completions` with `"model": "switchyard/general"`
-routes through the `[routes.general]` entry above. Any of the three request formats can address any
-route, and the server translates between them.
+routes through the `[routes.general]` entry above. The server translates between request formats
+supported by the selected route and its forwarding clients.
+
+Converse takes the route ID from the URL. Both `/model/switchyard/general/converse`
+and `/model/switchyard%2Fgeneral/converse` select the route `switchyard/general`.
+The server accepts bearer tokens and returns HTTP 400 for ARN model IDs.
 
 Set the top-level `fallback_client` to an entry under `[llm_clients]` to proxy any otherwise
 unmatched method and path through that client. The fallback client does not need a target. Requests
@@ -316,10 +363,12 @@ name to a compatible target, rewrite the upstream model ID, and use that target'
 `POST /v1/decision` accepts `{"input_format": "openai_chat", "request": {...}}`, where the
 nested request names the route in `model`. It executes required classifier or judge calls, then
 returns the selected target and ordered fallbacks with their model, format, base URL, and
-`extra_body`. It does not make a post-routing answer call. Routing-time calls still execute, and
+`extra_body`. Each target also includes its `reasoning_effort` or `reasoning_effort_map` when configured. It does not make a post-routing answer call. Routing-time calls still execute, and
 response-dependent algorithms such as escalation and advisor routing may produce an answer while
 deciding. When they do, the endpoint includes the buffered answer as `response`, encoded in
-`input_format`; otherwise the field is omitted.
+`input_format`; otherwise the field is omitted. When the algorithm attaches outcome metadata, the
+endpoint returns it as `metadata`, with the outcome ID, the algorithm name and the algorithm's
+evidence.
 
 For `stage_router`, `algorithm_stats.stage_router` groups routing decisions by source and semantic
 target and summarizes its score, confidence, and input-dimension histograms. These values reset

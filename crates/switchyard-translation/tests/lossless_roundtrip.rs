@@ -13,10 +13,34 @@ const FORMATS: [WireFormat; 4] = [
     WireFormat::OpenAiChat,
     WireFormat::AnthropicMessages,
     WireFormat::OpenAiResponses,
-    WireFormat::BedrockConverse,
+    WireFormat::AmazonConverse,
 ];
 
 type TestResult = std::result::Result<(), Box<dyn std::error::Error + Send + Sync>>;
+
+#[test]
+fn buffered_converse_translates_through_each_builtin_format() -> TestResult {
+    let engine = TranslationEngine::default();
+    let converse = WireFormat::AmazonConverse;
+    let policy = TranslationPolicy {
+        preservation: PreservationPolicy::Disabled,
+        ..TranslationPolicy::default()
+    };
+    let request = request_fixture(converse);
+    let response = response_fixture(converse);
+    for format in FORMATS {
+        let outbound = engine.translate_request(converse, format, &request, &policy)?;
+        let inbound = engine.translate_request(format, converse, &outbound.body, &policy)?;
+        assert_eq!(inbound.body, request, "request via {format:?}");
+
+        let outbound = engine.translate_response(converse, format, &response, &policy)?;
+        let inbound = engine.translate_response(format, converse, &outbound.body, &policy)?;
+        assert_eq!(inbound.body["output"], response["output"], "via {format:?}");
+        assert_eq!(inbound.body["stopReason"], "end_turn", "via {format:?}");
+        assert_eq!(inbound.body["usage"]["totalTokens"], 4, "via {format:?}");
+    }
+    Ok(())
+}
 
 // Verifies a concrete Responses -> Anthropic -> Chat -> Responses request cycle is exact.
 #[test]
@@ -64,15 +88,27 @@ fn embedded_preservation_roundtrips_requests_for_every_source_target_pair_exactl
     let engine = TranslationEngine::default();
     let policy = embed_policy();
 
-    for source in FORMATS {
+    for source in embedding_formats() {
         let original = request_fixture(source);
-        for target in FORMATS {
+        for target in embedding_formats() {
             let translated = engine
                 .translate_request(source, target, &original, &policy)
                 .unwrap_or_else(|error| {
                     panic!("request {source:?} -> {target:?} should translate: {error}")
                 })
                 .body;
+
+            let expected_temperature = match (source, target) {
+                (WireFormat::AnthropicMessages, WireFormat::AnthropicMessages) => Some(0.2),
+                (WireFormat::AnthropicMessages, _) => Some(0.4),
+                (_, WireFormat::AnthropicMessages) => None,
+                _ => Some(0.2),
+            };
+            assert_eq!(
+                translated.get("temperature"),
+                expected_temperature.map(Value::from).as_ref(),
+                "request {source:?} -> {target:?} temperature"
+            );
 
             if source == target {
                 assert_eq!(translated, original, "request {source:?} self-translation");
@@ -103,9 +139,9 @@ fn embedded_preservation_roundtrips_responses_for_every_source_target_pair_exact
     let engine = TranslationEngine::default();
     let policy = embed_policy();
 
-    for source in FORMATS {
+    for source in embedding_formats() {
         let original = response_fixture(source);
-        for target in FORMATS {
+        for target in embedding_formats() {
             let translated = engine
                 .translate_response(source, target, &original, &policy)
                 .unwrap_or_else(|error| {
@@ -142,7 +178,7 @@ fn embedded_preservation_survives_every_distinct_three_format_request_cycle() {
     let engine = TranslationEngine::default();
     let policy = embed_policy();
 
-    for source in FORMATS {
+    for source in embedding_formats() {
         let original = request_fixture(source);
         for (first, second) in distinct_hop_orders(source) {
             let first_body = engine
@@ -185,7 +221,7 @@ fn embedded_preservation_survives_every_distinct_three_format_response_cycle() {
     let engine = TranslationEngine::default();
     let policy = embed_policy();
 
-    for source in FORMATS {
+    for source in embedding_formats() {
         let original = response_fixture(source);
         for (first, second) in distinct_hop_orders(source) {
             let first_body = engine
@@ -241,6 +277,13 @@ fn in_memory_preservation_replays_exact_original_when_encoding_from_the_same_ir(
     Ok(())
 }
 
+// Converse cannot carry the preservation envelope in its wire payload.
+fn embedding_formats() -> impl Iterator<Item = WireFormat> {
+    FORMATS
+        .into_iter()
+        .filter(|format| *format != WireFormat::AmazonConverse)
+}
+
 // Builds the policy used by exact wire round-trip tests.
 fn embed_policy() -> TranslationPolicy {
     TranslationPolicy {
@@ -251,9 +294,7 @@ fn embed_policy() -> TranslationPolicy {
 
 // Returns every ordered two-hop path through distinct non-source formats.
 fn distinct_hop_orders(source: WireFormat) -> Vec<(WireFormat, WireFormat)> {
-    let others = FORMATS
-        .iter()
-        .copied()
+    let others = embedding_formats()
         .filter(|format| *format != source)
         .collect::<Vec<_>>();
     others
@@ -294,16 +335,20 @@ fn format_key(format: WireFormat) -> &'static str {
         WireFormat::OpenAiChat => "openai_chat",
         WireFormat::AnthropicMessages => "anthropic_messages",
         WireFormat::OpenAiResponses => "openai_responses",
-        WireFormat::BedrockConverse => "bedrock_converse",
         WireFormat::OpenAiDecisions => "openai_decisions",
         WireFormat::TypesafeSystemOne => "typesafe_systemone",
         WireFormat::GeminiDecisions => "gemini_decisions",
+        WireFormat::AmazonConverse => "amazon_converse",
     }
 }
 
 // Builds an intentionally broad request fixture for a provider format.
 fn request_fixture(format: WireFormat) -> Value {
     match format {
+        WireFormat::AmazonConverse => json!({
+            "messages": [{"role": "user", "content": [{"text": "Hello"}]}],
+            "inferenceConfig": {"maxTokens": 32}
+        }),
         WireFormat::OpenAiChat => json!({
             "model": "gpt-5.2",
             "messages": [
@@ -553,44 +598,6 @@ fn request_fixture(format: WireFormat) -> Value {
             "store": false,
             "truncation": "auto"
         }),
-        WireFormat::BedrockConverse => json!({
-            "system": [{"text": "Follow exact instructions."}],
-            "messages": [
-                {"role": "user", "content": [{"text": "Inspect this payload."}]},
-                {"role": "assistant", "content": [{
-                    "toolUse": {
-                        "toolUseId": "call_lookup",
-                        "name": "lookup",
-                        "input": {"query": "rust"}
-                    }
-                }]},
-                {"role": "user", "content": [{
-                    "toolResult": {
-                        "toolUseId": "call_lookup",
-                        "content": [{"text": "result"}],
-                        "status": "success"
-                    }
-                }]}
-            ],
-            "inferenceConfig": {
-                "maxTokens": 888,
-                "temperature": 0.2,
-                "topP": 0.91,
-                "stopSequences": ["STOP"]
-            },
-            "toolConfig": {
-                "tools": [{
-                    "toolSpec": {
-                        "name": "lookup",
-                        "description": "Lookup data",
-                        "inputSchema": {"json": {"type": "object"}}
-                    }
-                }],
-                "toolChoice": {"auto": {}}
-            },
-            "additionalModelRequestFields": {"top_k": 20},
-            "requestMetadata": {"trace": "bedrock-request"}
-        }),
         WireFormat::OpenAiDecisions
         | WireFormat::TypesafeSystemOne
         | WireFormat::GeminiDecisions => unreachable!(),
@@ -600,6 +607,11 @@ fn request_fixture(format: WireFormat) -> Value {
 // Builds an intentionally broad response fixture for a provider format.
 fn response_fixture(format: WireFormat) -> Value {
     match format {
+        WireFormat::AmazonConverse => json!({
+            "output": {"message": {"role": "assistant", "content": [{"text": "Hi"}]}},
+            "stopReason": "end_turn",
+            "usage": {"inputTokens": 3, "outputTokens": 1, "totalTokens": 4}
+        }),
         WireFormat::OpenAiChat => json!({
             "id": "chatcmpl_adversarial",
             "object": "chat.completion",
@@ -732,30 +744,6 @@ fn response_fixture(format: WireFormat) -> Value {
             "tools": [{"type": "web_search_preview"}],
             "metadata": {"trace": "responses-response", "kept": {"nested": true}},
             "service_tier": "default"
-        }),
-        WireFormat::BedrockConverse => json!({
-            "output": {
-                "message": {
-                    "role": "assistant",
-                    "content": [
-                        {"text": "Here is the answer."},
-                        {"toolUse": {
-                            "toolUseId": "call_lookup",
-                            "name": "lookup",
-                            "input": {"query": "rust"}
-                        }}
-                    ]
-                }
-            },
-            "stopReason": "tool_use",
-            "usage": {
-                "inputTokens": 10,
-                "outputTokens": 5,
-                "totalTokens": 15,
-                "cacheReadInputTokens": 2
-            },
-            "metrics": {"latencyMs": 42},
-            "additionalModelResponseFields": {"trace": "bedrock-response"}
         }),
         WireFormat::OpenAiDecisions
         | WireFormat::TypesafeSystemOne

@@ -5,6 +5,8 @@
 
 from switchyard_rust.libsy import (
     Algorithm,
+    AlgorithmFactory,
+    ConfiguredAlgorithm,
     ContextWindowExceededError,
     CustomClassifierConfig,
     DecisionCall,
@@ -22,12 +24,17 @@ from switchyard_rust.libsy import (
 )
 
 from . import algorithms as algorithms
+from ._classifier import DecisionClassifier, DecisionResult
 
 __all__ = [
     "Algorithm",
+    "AlgorithmFactory",
+    "ConfiguredAlgorithm",
     "ContextWindowExceededError",
     "CustomClassifierConfig",
     "DecisionCall",
+    "DecisionClassifier",
+    "DecisionResult",
     "DeescalationConfig",
     "EscalationClassifierConfig",
     "LibsyError",

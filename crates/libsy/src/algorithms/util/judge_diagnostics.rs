@@ -62,6 +62,7 @@ fn stop_reason_tag(stop_reason: Option<StopReason>) -> &'static str {
     match stop_reason {
         None => "unreported",
         Some(StopReason::EndTurn) => "end_turn",
+        Some(StopReason::StopSequence) => "stop_sequence",
         Some(StopReason::MaxTokens) => "max_tokens",
         Some(StopReason::ToolUse) => "tool_use",
         Some(StopReason::ContentFilter) => "content_filter",

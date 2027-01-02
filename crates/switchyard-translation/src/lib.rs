@@ -1,15 +1,12 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Pure Rust translation engine for Switchyard.
-//!
-//! The crate translates provider wire formats through a neutral Switchyard
-//! conversation IR. It intentionally has no dependency on provider SDKs, HTTP
-//! servers, Python objects, or FFI bindings.
+#![doc = include_str!("../README.md")]
 
 pub mod codecs;
 pub(crate) mod codex_custom_tools;
 pub(crate) mod codex_namespaces;
+mod compaction;
 pub mod diagnostic;
 pub mod engine;
 pub mod error;
@@ -20,12 +17,17 @@ mod sse;
 pub mod stream;
 pub mod util;
 
+pub use codecs::common::is_prompt_caching_explicit;
+pub use codecs::responses::is_anthropic_thinking_envelope;
 pub use switchyard_protocol::stream::{
-    LlmResponseChunk, LlmResponseStream, LlmResponseStreamEvent, LlmStreamError,
+    ContentBlockKind, LlmResponseChunk, LlmResponseStream, LlmResponseStreamEvent, LlmStreamError,
     ProviderStreamEvent,
 };
 pub use switchyard_protocol::{decision, decision_wire, format, llm};
 
+pub use codecs::media;
+pub use codex_namespaces::flatten_codex_namespaces_for_provider;
+pub use compaction::normalize_compaction;
 pub use diagnostic::*;
 pub use engine::*;
 pub use error::*;
@@ -37,5 +39,5 @@ pub use policy::*;
 pub use stream::*;
 pub use util::{
     PRESERVATION_METADATA_KEY, normalize_anthropic_tool_use_ids, prepare_request_for_target,
-    sanitize_anthropic_tool_use_id,
+    remap_reasoning_effort, sanitize_anthropic_tool_use_id,
 };

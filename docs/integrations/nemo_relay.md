@@ -18,11 +18,26 @@ a configured Switchyard route. For example, if the route is `switchyard/core`
 and its target is `azure/openai/gpt-5.5`, requesting the target name directly
 still delegates the request to Relay.
 
-This plugin build uses `nemo-relay-plugin` 0.10.0 and requires Relay
-`>=0.10.0, <1.0.0`. Older hosts cannot load it because Relay 0.10 changes the
-native callback layout. If you use an older plugin build on Relay 0.8.x or
-0.9.0, send unmanaged traffic through a separate Relay instance with the plugin
-disabled. Upgrading Switchyard alone does not upgrade the Relay host.
+The published Switchyard plugin 0.4.0 on Relay 0.10.2 can also rewrite errors
+for unmanaged models. An upstream 403 can become a generic 400 for a buffered
+request, or HTTP 200 followed by an aborted body for a streaming request.
+If you need to preserve the upstream status for unmanaged traffic on these
+setups, send that traffic through a separate Relay instance with the plugin
+disabled.
+
+This plugin build uses `nemo-relay-plugin` `1.0.0` and requires Relay
+`>=1.0.0, <2.0.0`. Relay 1.0 uses native plugin API `v1.0`.
+Rebuild older plugin libraries before loading them into Relay 1.0.
+Upgrading Switchyard alone does not upgrade the Relay host.
+
+For managed routes, known upstream HTTP errors retain their status through
+Relay's HTTP-error API. The client receives the generic message
+`Switchyard route execution failed`; provider error bodies remain private.
+Failures without a known HTTP error status keep Relay's existing error handling.
+
+This preserves the HTTP status for buffered responses. Relay's streaming path
+can send HTTP 200 before route execution finishes, so later failures cannot
+change that status and retain the existing stream-error behavior.
 
 ## Why Use Switchyard with NeMo Relay?
 
@@ -49,7 +64,7 @@ See the [upstream error compatibility note](#upstream-error-compatibility) befor
 using older Relay versions.
 
 Routing does not require Relay. You can instead run the
-[standalone server](../getting_started.md#server-path) or embed
+[standalone server](../operations/local_evaluation.md) or embed
 [`switchyard-libsy`](../../crates/libsy/README.md) directly.
 
 ### Measure the Cost of Routing
@@ -144,8 +159,7 @@ and
 
 ## Set Up the Plugin
 
-For Switchyard `0.3.0`, select a matching published `switchyard-plugin` bundle
-from the
+Select a published `switchyard-plugin` bundle from the
 [NeMo Relay Plugins releases](https://github.com/NVIDIA/NeMo-Relay-Plugins/releases).
 Confirm its Switchyard source commit in the release metadata. Plugin versions
 are managed separately and can match the Switchyard version. The bundle
@@ -169,12 +183,18 @@ the plugin, and restart Relay. Relay documents how to
 and how it
 [validates the package before loading code](https://docs.nvidia.com/nemo/relay/configure-plugins/discoverable-plugins#validate-before-loading-code).
 
-!!! note "Relay compatibility"
+Check the Relay host version against the published bundle you plan to install:
 
-    The plugin requires `relay = ">=0.10.0, <1.0.0"` and native plugin API `1`.
-    The packaged
-    [`relay-plugin.toml`](../../crates/switchyard-nemo-relay-plugin/relay-plugin.toml)
-    is the source of truth.
+- [Bundle 0.3.0](https://github.com/NVIDIA/NeMo-Relay-Plugins/releases/tag/switchyard-plugin-0.3.0)
+  supports Relay `>=0.8.0, <0.10`. The release notes give the supported range
+  for this bundle.
+- [Bundle 0.4.0](https://github.com/NVIDIA/NeMo-Relay-Plugins/releases/tag/switchyard-plugin-0.4.0)
+  requires Relay `>=0.10.1, <1.0.0` and native plugin API `1`, as specified in
+  its packaged `relay-plugin.toml`.
+
+For other bundles, see the release notes and packaged manifest. Builds from
+this checkout require Relay `>=1.0.0, <2.0.0` and native plugin API `v1.0`.
+For a source build, see the [manifest in your checkout](../../crates/switchyard-nemo-relay-plugin/relay-plugin.toml).
 
 Configure exactly one Switchyard deployment source: either
 `switchyard_config_path`, which points to the TOML used by `switchyard-server`,
@@ -231,9 +251,10 @@ describes the same format and credential rules.
 
 ### Header Forwarding
 
-Caller headers are forwarded upstream except credentials and headers owned by
-the HTTP client, such as connection and content headers. Authentication and
-configured extra headers follow the selected client's settings in the
+With deployment-owned credentials, the plugin forwards only the caller's
+`x-request-id` and `x-session-id` headers upstream. It drops either header if
+the caller lists it in `Connection`. Authentication and configured extra
+headers follow the selected client's settings in the
 [TOML schema](../reference/toml_schema.md).
 
 ### Streaming
@@ -285,7 +306,7 @@ Subscribers and log or trace exporters can read them, but Relay does not copy
 them into exported metric attributes.
 
 These values come from request headers rather than Relay's active scope. Relay's
-[session and subagent headers](https://docs.nvidia.com/nemo/relay/nemo-relay-cli/basic-usage#runtime-mapping)
+[session and subagent headers](https://docs.nvidia.com/nemo/relay/v0.11.3/nemo-relay-cli/basic-usage#runtime-mapping)
 can populate them for correlation. They do not by themselves mark a request as
 delegated work for Switchyard's
 [`subagents` router](../routing_algorithms/subagent_routing.md). For algorithms
@@ -295,8 +316,9 @@ provides a value, the Switchyard session ID remains unset.
 
 ## Routing Telemetry
 
-Relay sees one LLM lifecycle for the request made by the agent. Switchyard
-reports the routing work through Relay marks and metrics. Existing Relay
+Relay records one outer LLM lifecycle for the request made by the agent.
+Switchyard also reports internal client-call scopes, routing marks, and metrics.
+Existing Relay
 [subscribers](https://docs.nvidia.com/nemo/relay/about-nemo-relay/concepts/subscribers#how-subscribers-relate-to-events)
 can receive these records, but each output format presents them differently.
 
@@ -304,17 +326,24 @@ can receive these records, but each output format presents them differently.
 
 | Output | What the current integration shows |
 | --- | --- |
-| ATIF | The request and response seen by the agent. Internal routing is not added as separate steps or included in `final_metrics`. Relay-managed ATIF files may retain the raw records under `extra.observed_events`. |
-| OpenTelemetry traces, including OpenInference | Relay's outer LLM span, nested `libsy.client_call` and `libsy.upstream_attempt` duration scopes, plus eligible routing marks. |
+| ATIF | Relay's trajectory projection. With Relay 0.11.1, internal Switchyard LLM scopes can become additional steps and contribute usage to `final_metrics`. The answer can appear in both an internal scope and the outer request. Relay-managed ATIF files may also retain raw records under `extra.observed_events`. |
+| OpenTelemetry traces, including OpenInference | Relay's outer LLM span, nested `libsy.client_call`, `libsy.upstream_attempt`, and `libsy.decision_client_call` duration scopes, plus eligible routing marks. |
 | OpenTelemetry metrics | Switchyard request, routing-call, latency, token, and failure measurements. Combine the reported routing usage with Relay's answer cost to estimate the observed routed cost. |
 | OTLP logs | Non-metric Switchyard marks that meet the configured severity threshold. |
 
-The plugin captures two existing Switchyard spans. Each routing or answer LLM
+ATIF projection is controlled by the Relay host version. Do not treat
+`final_metrics` as answer-only usage or deduplicated provider consumption. Inspect
+the outer response usage and individual call scopes before calculating totals;
+repeated usage in an export does not imply additional provider requests or charges.
+
+The plugin captures existing Switchyard spans. Each routing or answer LLM
 call becomes a `libsy.client_call` scope. Physical HTTP attempts and retries
 become `libsy.upstream_attempt` child scopes. Buffered calls close with the response;
-streaming calls close when the stream finishes, fails, or is dropped. The
-projection contains allowlisted, payload-free routing metadata only and does not
-copy prompts, responses, provider error bodies, or credentials into Relay.
+streaming calls close when the stream finishes, fails, or is dropped. Typed
+decision calls become `libsy.decision_client_call` scopes. The
+projection contains allowlisted routing metadata by default. Optional
+[routing payload capture](#inspect-classifier-and-judge-payloads) adds the final
+classifier/judge request and successful buffered response.
 
 `switchyard.call_phase` records when Switchyard issued a client call:
 `routing` while the algorithm was still deciding, or `completion` after a
@@ -327,7 +356,105 @@ classification as `routing` or `answer`.
 | --- | --- | --- | --- |
 | Routing or answer model call | `libsy.client_call` scope | Relay's managed request scope | Starts with the Switchyard call and closes with the buffered response or terminal stream event. |
 | Physical provider request or retry | `libsy.upstream_attempt` scope | Its `libsy.client_call` scope | Starts before the HTTP attempt and closes on response, error, or cancellation. |
+| System One or OpenAI Decisions call | `libsy.decision_client_call` scope | Relay's managed request scope | Starts with the decision call and closes on response, error, or cancellation. |
 | Routing request, decision, overhead, or failure | Existing `switchyard.routing.*` mark | Active Relay scope at emission | Point-in-time mark using the existing outcome fields. |
+
+### Inspect Classifier and Judge Payloads
+
+Routing payload capture is available through the native NeMo Relay plugin and
+is disabled by default. It is not a standalone Switchyard configuration option.
+Use it to inspect the final classifier/judge request, including its system
+prompt, task context, output schema, resolved model, and target body settings,
+plus its successful buffered response. This helps distinguish a poor verdict
+from missing task context. System One and OpenAI Decisions requests and
+successful buffered responses are supported too.
+
+Add these options to the existing `plugins.dynamic.config` table in your Relay
+`plugins.toml`, then restart the host:
+
+```toml
+[plugins.dynamic.config]
+switchyard_config_path = "/etc/switchyard/routes.toml"
+capture_routing_payloads = true
+```
+
+`max_routing_payload_bytes` defaults to 262144 encoded bytes (256 KiB) per
+request or response body, per attempt, before sanitization. It must be positive.
+Larger bodies are omitted entirely, not retained as a prefix:
+
+```json
+{"body": null, "truncated": true}
+```
+
+The full request still reaches the model. The capture limit does not change
+which messages the classifier receives; see
+[classifier context selection](../routing_algorithms/llm_classifier_routing.md#tuning-options).
+
+For a debugging session that needs larger bodies, set an override in the same
+`plugins.dynamic.config` table and restart the host. For example, allow up to
+2 MiB per body:
+
+```toml
+max_routing_payload_bytes = 2097152
+```
+
+This is a per-body limit, not a total memory budget. Larger limits increase
+memory use and export volume, especially with concurrent calls or retries.
+Exporters and their backends can impose smaller limits. After debugging, set
+`capture_routing_payloads = false` and restart the host; remove the size override
+to restore the default for later sessions.
+
+Within the routed request's trace:
+
+1. Find the `libsy.client_call` scope for the classifier/judge model, with
+   `switchyard.call_phase = routing`.
+2. Open its `libsy.upstream_attempt` child. The request is the scope input;
+   its successful buffered response is the scope output. Retries have separate
+   attempt scopes. Retained payloads have a JSON string in `body` and
+   `truncated = false`.
+3. Inspect the `switchyard.routing.decision` mark on the same routed request
+   for the selected and served model. The judge response contains the returned
+   verdict; the decision mark records what Switchyard did with it.
+
+For System One or OpenAI Decisions, inspect the input and output on
+`libsy.decision_client_call` directly. The captured request uses the provider's
+final `state` or `input` field and encoded questions.
+
+For an [ATOF export](https://docs.nvidia.com/nemo/relay/configure-plugins/observability/atof),
+the request appears directly in the attempt start event's `data`, and the
+response in the matching end event's `data`. Their `uuid` values match;
+`parent_uuid` identifies the classifier call. For example, inspect complete
+captured requests with:
+
+```bash
+jq 'select((.name == "libsy.upstream_attempt" or .name == "libsy.decision_client_call") and .scope_category == "start" and .data.body != null) | .data.body | fromjson' events.jsonl
+```
+
+Find omitted request or response bodies with:
+
+```bash
+jq 'select((.name == "libsy.upstream_attempt" or .name == "libsy.decision_client_call") and .data.truncated == true) | {uuid, scope_category}' events.jsonl
+```
+
+Capture follows routing-phase HTTP calls, which include LLM classifier/judge
+calls, typed decision-client calls, and other model calls used while deciding a
+route. It excludes completion-phase payloads, streamed response bodies, and
+HTTP error bodies. This option belongs to the
+native Relay plugin; enabling standalone Switchyard TRACE logging does not
+enable payload capture.
+
+Payloads can contain sensitive task data. To mask configured provider keys,
+the plugin decodes the captured JSON, redacts it, and serializes the copy again.
+JSON strings, such as classifier content and tool arguments, are decoded too.
+Traversal is limited to 64 levels, including JSON encoded inside strings.
+Whitespace and escape spellings may change. Ordinary bracketed prose is kept
+and redacted as text. If JSON-looking text cannot be decoded and contains
+backslash escapes, or the depth limit is exceeded, the body is omitted
+(`body: null`). An invalid outer JSON body is also omitted when keys are configured.
+Captured data passes through Relay's normal event
+sanitizers and configured exporters. Personal data and other secrets require
+suitable sanitizers; see Relay's
+[PII redaction options](https://docs.nvidia.com/nemo/relay/configure-plugins/pii-redaction/about).
 
 ### How Routing Appears in Traces
 
@@ -348,6 +475,7 @@ flowchart LR
     llm["LLM call"]
     call["libsy.client_call<br/>routing or completion"]
     attempt["libsy.upstream_attempt<br/>one per HTTP attempt"]
+    decision_call["libsy.decision_client_call<br/>typed decision"]
     requested["mark:switchyard.routing.requested<br/>zero duration"]
     calls["mark:switchyard.routing.llm_call<br/>zero duration"]
     overhead["mark:switchyard.routing.overhead<br/>zero duration"]
@@ -356,6 +484,7 @@ flowchart LR
     agent --> llm
     llm --> call
     call --> attempt
+    llm --> decision_call
     agent --> requested
     agent --> calls
     agent --> overhead
@@ -398,7 +527,11 @@ supported trace projections, but Relay's OTLP logs default to Info. Set
 `minimum_severity` to `debug` to include these call records in
 [log export](https://docs.nvidia.com/nemo/relay/configure-plugins/observability/opentelemetry#log-export).
 
-Switchyard marks use the target's upstream model ID, not its local TOML key.
+Switchyard marks keep provider model IDs in `selected_model` and `served_model`.
+Decision marks also include `selected_target`, `served_target`, and the served target's
+configured `reasoning_effort`. Targets sharing one provider model remain distinguishable.
+`fallback_used` compares target identities, so a fallback between two targets sharing a
+provider model is still reported.
 Relay request telemetry normally uses the Switchyard route ID, while response
 telemetry can report the model that answered.
 
@@ -409,7 +542,8 @@ response is available, the error mark describes the terminal failure instead.
 `outcome_id` is present when the algorithm runner supplies outcome metadata.
 When the algorithm supplies evidence, the plugin includes an object containing
 supported string fields (`source`, `verdict`, `trigger`, and `reason_code`) and
-numeric fields (`score`, `confidence`, and `threshold`). Other fields and values
+numeric fields (`score`, `confidence`, `threshold`, `capable_score`, and
+`capable_threshold`). Other fields and values
 of the wrong type are omitted. String values longer than 64 bytes are also omitted
 and should be stable, non-sensitive labels.
 
@@ -438,9 +572,11 @@ Configure delivery through Relay's
 
 ## Data Handling
 
-Switchyard routing telemetry excludes request and response content. Its marks
-do not contain prompts, bodies, headers, credentials, raw provider responses,
-or free-form provider errors. Relay's LLM events can capture request and
-response data according to Relay's
+By default, Switchyard routing telemetry excludes request and response content.
+Enabling [routing payload capture](#inspect-classifier-and-judge-payloads) adds
+internal routing requests and successful buffered responses to
+`libsy.upstream_attempt` and `libsy.decision_client_call` scopes. Routing marks
+remain payload-free.
+Relay's LLM events can capture request and response data according to Relay's
 [input and output event semantics](https://docs.nvidia.com/nemo/relay/about-nemo-relay/concepts/events#input-and-output-payloads),
 independently of these Switchyard marks.

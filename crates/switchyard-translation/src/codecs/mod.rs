@@ -4,11 +4,11 @@
 //! Buffered wire-format codecs that translate between provider JSON and IR.
 
 pub mod anthropic;
-pub mod bedrock;
 pub(crate) mod common;
+pub mod converse;
 pub mod decisions;
+pub mod media;
 pub mod openai_chat;
-mod openai_media;
 pub mod responses;
 pub mod stream;
 mod structured_output;

@@ -6,13 +6,15 @@
 use serde_json::{Map, Value};
 use switchyard_protocol::codex_namespaces::TOOL_NAMESPACES_KEY;
 
-use crate::codecs::common::ANTHROPIC_REQUEST_KEY;
+use crate::codecs::anthropic::MAX_TEMPERATURE;
+use crate::codecs::common::{OPENAI_REQUEST_KEY, scale_temperature};
 use crate::codex_custom_tools::{ADDITIONAL_TOOLS_KEY, CUSTOM_CALL_OUTPUTS_KEY, CUSTOM_TOOLS_KEY};
 use crate::util::{SWITCHYARD_METADATA_KEY, validate_request_capabilities};
 use crate::{
     ContentBlock, LlmRequest, LossyConversionPolicy, PreservationPolicy, Result, TranslationEngine,
     TranslationError, TranslationPolicy, WireFormat,
 };
+use switchyard_protocol::{ANTHROPIC_REQUEST_KEY, MAX_IR_TEMPERATURE};
 
 /// Owns a native Anthropic body and the normalized request decoded from it.
 ///
@@ -42,6 +44,7 @@ impl NativeAnthropicRequest {
         for key in [
             SWITCHYARD_METADATA_KEY,
             ANTHROPIC_REQUEST_KEY,
+            OPENAI_REQUEST_KEY,
             TOOL_NAMESPACES_KEY,
             CUSTOM_TOOLS_KEY,
             ADDITIONAL_TOOLS_KEY,
@@ -117,11 +120,13 @@ impl NativeAnthropicRequest {
             &self.request.output.max_output_tokens,
             &edited.output.max_output_tokens,
         )?;
+        let native_temperature =
+            |value| scale_temperature(value, MAX_IR_TEMPERATURE, MAX_TEMPERATURE);
         replace_changed(
             object,
             "temperature",
-            &self.request.sampling.temperature,
-            &edited.sampling.temperature,
+            &self.request.sampling.temperature.map(native_temperature),
+            &edited.sampling.temperature.map(native_temperature),
         )?;
         replace_changed(
             object,
